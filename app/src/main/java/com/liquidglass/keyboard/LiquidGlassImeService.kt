@@ -175,6 +175,8 @@ class LiquidGlassImeService : InputMethodService() {
     private var liveTranslationController: LiveTranslationController? = null
     private var translationInputConnection: InputConnection? = null
     private var isTranslationPanelVisible = false
+    private var isTranslationLangSheetVisible = false
+    private var translationLangSheetSource = true
     private var isVoicePanelVisible = false
     private var voiceRecognitionController: VoiceRecognitionController? = null
     private var voiceIsListening = false
@@ -281,7 +283,14 @@ class LiquidGlassImeService : InputMethodService() {
         toolbarView = topBar
 
         // Translation is a compact composer above the unchanged toolbar.
-        if (isTranslationPanelVisible) {
+        // Language sheet replaces the composer while open; it must also fold
+        // away whenever the translation panel itself closes.
+        if (isTranslationLangSheetVisible && !isTranslationPanelVisible) {
+            isTranslationLangSheetVisible = false
+        }
+        if (isTranslationLangSheetVisible) {
+            root.addView(createTranslationLanguageSheet())
+        } else if (isTranslationPanelVisible) {
             root.addView(createTranslationPanel())
         }
         root.addView(topBar)
@@ -550,8 +559,11 @@ class LiquidGlassImeService : InputMethodService() {
                 ic.performEditorAction(action)
             } else sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
         }.apply {
-            textSize = 21f
+            textSize = 23f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
             setTextColor(getColor(R.color.mozera_text_primary))
+            includeFontPadding = false
+            gravity = Gravity.CENTER
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(getColor(R.color.mozera_wine), getColor(R.color.mozera_wine_deep))).apply {
                 cornerRadius = dp(14).toFloat()
@@ -581,7 +593,16 @@ class LiquidGlassImeService : InputMethodService() {
                 isSymbolsSecondPage = false
             }
             setInputView(onCreateInputView())
-        }.apply { contentDescription = "الأرقام والرموز"; textSize = 12f }
+        }.apply {
+            contentDescription = "الأرقام والرموز"
+            textSize = 12f
+            // Never stack the ؟١٢٣ glyphs vertically (user feedback: the
+            // label wrapped into a column).
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dp(4), 0, dp(4), 0)
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
         symbolsButton.setOnLongClickListener {
             if (isSymbolsLayout) { isSymbolsSecondPage = !isSymbolsSecondPage; setInputView(onCreateInputView()) }
             true
@@ -1230,7 +1251,12 @@ class LiquidGlassImeService : InputMethodService() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        // The toggle chips above already own translate/clipboard/voice/
+        // settings — showing them again in the actions row was the
+        // "translation appears twice" complaint (2026-12-23).
+        val chipOwned = setOf("translate", "clipboard", "voice", "settings")
         val visibleActions = KeyboardPrefs.getToolbarActions(this)
+            .filter { it !in chipOwned }
             .take(KeyboardPrefs.getToolbarVisibleCount(this))
         visibleActions.forEach { action ->
             val label = toolbarLabel(action)
@@ -1255,7 +1281,116 @@ class LiquidGlassImeService : InputMethodService() {
         return panel
     }
 
+    private fun translationLanguageCodes(source: Boolean): List<String> {
+        val supported = runCatching {
+            com.google.mlkit.nl.translate.TranslateLanguage.getAllLanguages().sorted()
+        }.getOrDefault(
+            listOf(
+                "ar", "en", "fr", "es", "de", "it", "pt", "tr", "ru", "zh", "ja", "ko",
+                "hi", "ur", "fa", "ms", "id", "bn", "sw", "nl", "sv", "pl", "uk", "th",
+                "vi", "fil", "cs", "el", "he", "ro", "bg", "da", "fi", "hu", "no"
+            )
+        )
+        return if (source) listOf("auto") + supported else supported
+    }
+
+    /**
+     * In-keyboard language sheet (user feedback 2026-12-23): the old
+     * AlertDialog from the IME service never appeared — the picker must live
+     * INSIDE the keyboard like Gboard's "Translate from" list.
+     */
+    private fun openTranslationLanguageSheet(source: Boolean) {
+        translationLangSheetSource = source
+        isTranslationLangSheetVisible = true
+        isTranslationPanelVisible = true
+        setInputView(onCreateInputView())
+    }
+
+    private fun translationSheetLabel(code: String): String {
+        if (code == "auto") return "كشف اللغة تلقائيًا"
+        return runCatching {
+            val locale = Locale.forLanguageTag(code)
+            val en = locale.getDisplayLanguage(Locale.ENGLISH).ifBlank { code }
+            val ar = locale.getDisplayLanguage(Locale("ar"))
+            if (ar.isBlank() || ar.equals(en, true)) en else "$ar • $en"
+        }.getOrDefault(code)
+    }
+
+    private fun createTranslationLanguageSheet(): View {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(9), dp(7), dp(9), dp(9))
+            background = glassPanelDrawable(dp(16), true)
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = if (translationLangSheetSource) "ترجمة من" else "ترجمة إلى"
+            setTextColor(getColor(R.color.mozera_text_primary))
+            textSize = 14f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }, LinearLayout.LayoutParams(0, dp(40), 1f))
+        header.addView(makeActionButton("×") {
+            isTranslationLangSheetVisible = false
+            setInputView(onCreateInputView())
+        }.apply { textSize = 16f }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header)
+
+        val source = translationLangSheetSource
+        val current = if (source) translationSourceLanguage else translationTargetLanguage
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        translationLanguageCodes(source).forEach { code ->
+            val selected = code == current
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(46)
+                setPadding(dp(8), dp(5), dp(8), dp(5))
+                isClickable = true
+                isFocusable = true
+                background = glassKeyDrawable(false, false)
+                setOnClickListener {
+                    clearLiveComposition()
+                    if (source) {
+                        translationSourceLanguage = code
+                    } else {
+                        translationTargetLanguage = code
+                        KeyboardPrefs.setTranslationTarget(this@LiquidGlassImeService, code)
+                    }
+                    isTranslationLangSheetVisible = false
+                    setInputView(onCreateInputView())
+                }
+            }
+            row.addView(TextView(this).apply {
+                text = if (selected) "✓" else "  "
+                textSize = 15f
+                setTextColor(getColor(R.color.mozera_accent_soft))
+            }, LinearLayout.LayoutParams(dp(28), dp(32)))
+            row.addView(TextView(this).apply {
+                text = translationSheetLabel(code)
+                textSize = 14f
+                setTextColor(getColor(R.color.mozera_text_primary))
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, dp(34), 1f))
+            list.addView(row, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(2) })
+        }
+        scroll.addView(list)
+        panel.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320))
+        )
+        return panel
+    }
+
     private fun createTranslationPanel(): View {
+        // Gboard-style composer: [source pill] ⇄ [target pill] on top, live
+        // translate field below (reference screenshots 182030/182037).
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(7), dp(4), dp(7), dp(5))
@@ -1273,8 +1408,12 @@ class LiquidGlassImeService : InputMethodService() {
                 ellipsize = android.text.TextUtils.TruncateAt.END
             }
         languageRow.addView(languageButton(translationLanguageLabel(translationSourceLanguage)) {
-            showTranslationLanguagePicker(true)
-        }, LinearLayout.LayoutParams(0, dp(32), 1f))
+            openTranslationLanguageSheet(source = true)
+        }.apply {
+            background = glassKeyDrawable(true, false)
+            minHeight = dp(34)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
         languageRow.addView(languageButton("⇄") {
             clearLiveComposition()
             val oldSource = translationSourceLanguage
@@ -1285,10 +1424,14 @@ class LiquidGlassImeService : InputMethodService() {
             } else oldSource
             KeyboardPrefs.setTranslationTarget(this, translationTargetLanguage)
             setInputView(onCreateInputView())
-        }, LinearLayout.LayoutParams(dp(36), dp(32)))
+        }, LinearLayout.LayoutParams(dp(38), dp(34)))
         languageRow.addView(languageButton(translationLanguageLabel(translationTargetLanguage)) {
-            showTranslationLanguagePicker(false)
-        }, LinearLayout.LayoutParams(0, dp(32), 1f))
+            openTranslationLanguageSheet(source = false)
+        }.apply {
+            background = glassKeyDrawable(true, false)
+            minHeight = dp(34)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
         val status = TextView(this).apply {
             text = "●"
             textSize = 10f
@@ -1336,7 +1479,7 @@ class LiquidGlassImeService : InputMethodService() {
             setText(translationDraft)
             setTextColor(getColor(R.color.mozera_text_primary))
             setHintTextColor(getColor(R.color.mozera_text_secondary))
-            hint = "اكتب ثم اضغط ترجمة (يدويًا)"
+            hint = "اكتب… والترجمة تدخل المحادثة مباشرة"
             textSize = 13f
             minLines = 1
             maxLines = 1
@@ -1352,23 +1495,6 @@ class LiquidGlassImeService : InputMethodService() {
         }
         translationInputField = editor
         inputRow.addView(editor, LinearLayout.LayoutParams(0, dp(40), 1f))
-        // Manual-only translation (user feedback 2026-12-23): the panel
-        // translates when the button is pressed, never automatically while
-        // typing.
-        inputRow.addView(makeActionButton("ترجمة") {
-            if (translationDraft.isNotBlank()) {
-                translationErrorNotified = false
-                translationStatusView?.apply {
-                    text = "…"
-                    setTextColor(getColor(R.color.mozera_accent_soft))
-                    contentDescription = "جارٍ الترجمة"
-                }
-                requestLiveTranslation(translationDraft)
-            }
-        }.apply {
-            textSize = 12f
-            contentDescription = "ترجمة النص المكتوب"
-        }, LinearLayout.LayoutParams(dp(66), dp(40)).apply { leftMargin = dp(4) })
         panel.addView(inputRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(40)
         ).apply { topMargin = dp(3) })
@@ -1378,17 +1504,23 @@ class LiquidGlassImeService : InputMethodService() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 translationDraft = s?.toString().orEmpty()
                 translationStatusView?.apply {
-                    // Manual-only: typing marks the panel ready; pressing the
-                    // translate button runs the request.
-                    text = "●"
-                    setTextColor(getColor(R.color.mozera_text_secondary))
-                    contentDescription = if (translationDraft.isBlank()) "جاهزة" else "اضغط ترجمة"
+                    // Live translation (user 2026-12-23: text must flow into
+                    // the chat automatically — no translate button).
+                    text = if (translationDraft.isBlank()) "●" else "…"
+                    setTextColor(
+                        if (translationDraft.isBlank()) getColor(R.color.mozera_text_secondary)
+                        else getColor(R.color.mozera_accent_soft)
+                    )
+                    contentDescription = if (translationDraft.isBlank()) "جاهزة" else "جارٍ الترجمة"
                 }
+                requestLiveTranslation(translationDraft)
                 updateSmartSuggestions()
             }
             override fun afterTextChanged(s: Editable?) = Unit
         })
-        // Manual-only: reopening the panel never auto-translates the draft.
+        editor.post {
+            if (translationDraft.isNotBlank()) requestLiveTranslation(translationDraft)
+        }
         return panel
     }
 
@@ -2478,7 +2610,7 @@ class LiquidGlassImeService : InputMethodService() {
     private fun makeGlassKey(text: String, utility: Boolean, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             this.text = text
-            textSize = if (utility) 17f else 19f
+            textSize = if (utility) 19f else 19f
             setTextColor(getColor(R.color.mozera_text_primary))
             gravity = Gravity.CENTER
             includeFontPadding = false
@@ -2996,26 +3128,31 @@ class LiquidGlassImeService : InputMethodService() {
             }
         }
 
-    private fun makeIconActionButton(iconRes: Int, description: String, onClick: () -> Unit): TextView =
-        TextView(this).apply {
-            text = ""
+    // Centered icon button: a FrameLayout with a padded ImageView is the only
+    // layout that stays perfectly centered in BOTH RTL and LTR (compound
+    // drawables drifted to one side — user feedback 2026-12-23: mic/quick/
+    // emoji buttons "thrown to the side, clipped").
+    private fun makeIconActionButton(iconRes: Int, description: String, onClick: () -> Unit): FrameLayout =
+        FrameLayout(this).apply {
             contentDescription = description
-            gravity = Gravity.CENTER
-            includeFontPadding = false
+            isClickable = true
+            isFocusable = true
             background = GlassMaterial.surfaceStateDrawable(this@LiquidGlassImeService, 12, true)
-            val icon = androidx.core.content.ContextCompat.getDrawable(
-                this@LiquidGlassImeService, iconRes
-            )?.mutate()?.apply {
-                // Use a consistent, legible glyph size across toolbar and quick tools.
-                setBounds(0, 0, dp(26), dp(26))
-            }
-            setCompoundDrawables(icon, null, null, null)
-            setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.mozera_text_primary)))
             elevation = dp(3).toFloat()
             setOnClickListener {
                 vibrateKey()
                 onClick()
             }
+            addView(ImageView(this@LiquidGlassImeService).apply {
+                setImageResource(iconRes)
+                contentDescription = description
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(7), dp(7), dp(7), dp(7))
+                setColorFilter(getColor(R.color.mozera_text_primary))
+            }, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ))
         }
 
     private fun weightedKey(weight: Float): LinearLayout.LayoutParams =

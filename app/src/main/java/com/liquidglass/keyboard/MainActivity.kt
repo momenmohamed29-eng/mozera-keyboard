@@ -509,7 +509,12 @@ class MainActivity : AppCompatActivity() {
         val values = (listOf("auto") + translationModelCodes()).toTypedArray()
         val labels = values.map { code ->
             if (code == "auto") "تلقائي حسب لغة الكتابة"
-            else java.util.Locale.forLanguageTag(code).getDisplayLanguage(java.util.Locale("ar"))
+            else {
+                val l = java.util.Locale.forLanguageTag(code)
+                val en = l.getDisplayLanguage(java.util.Locale.ENGLISH).ifBlank { code }
+                val ar = l.getDisplayLanguage(java.util.Locale("ar"))
+                if (ar.isBlank() || ar.equals(en, true)) en else "$ar • $en"
+            }
         }.toTypedArray()
         val selected = values.indexOf(KeyboardPrefs.getTranslationTarget(this)).coerceAtLeast(0)
         AlertDialog.Builder(this)
@@ -1145,8 +1150,19 @@ class MainActivity : AppCompatActivity() {
         val seek = SeekBar(this).apply {
             this.max = max - min
             progress = (value - min).coerceIn(0, this.max)
-            progressTintList = android.content.res.ColorStateList.valueOf(getColor(R.color.mozera_glass_edge))
-            thumbTintList = android.content.res.ColorStateList.valueOf(accent)
+            // Refreshed slider look (user feedback: sliders "تعبانة"): tall
+            // comfortable hit area, bright accent progress, round thumb with
+            // a light rim so the handle is obvious.
+            minimumHeight = dp(40)
+            setPadding(0, dp(9), 0, dp(9))
+            splitTrack = false
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            thumb = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(accent)
+                setStroke(dp(2), android.graphics.Color.WHITE)
+                setSize(dp(18), dp(18))
+            }
         }
         fun refresh(progress: Int) { title.text = "$label  •  ${progress + min}$suffix" }
         refresh(seek.progress)
