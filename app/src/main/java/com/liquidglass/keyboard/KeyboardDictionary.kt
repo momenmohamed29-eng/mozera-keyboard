@@ -69,7 +69,11 @@ object KeyboardDictionary {
         val normalizedLength = KeyboardTextNormalizer.normalize(word).length
         val maxDistance = if (normalizedLength >= 8) 2 else 1
         val dictionaryCandidates = if (index == null) {
-            SmartSuggestionEngine.offlineWords(isArabic)
+            // First boundary can land before the async index exists — never
+            // hand the full 50k list to correction on the IME main thread.
+            SmartSuggestionEngine.offlineWords(isArabic).filter {
+                kotlin.math.abs(KeyboardTextNormalizer.normalize(it).length - normalizedLength) <= maxDistance
+            }
         } else {
             (normalizedLength - maxDistance..normalizedLength + maxDistance)
                 .flatMap { index.byNormalizedLength[it].orEmpty() }

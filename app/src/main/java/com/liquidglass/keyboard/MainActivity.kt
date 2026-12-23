@@ -49,9 +49,15 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val scroll = ScrollView(this).apply {
+            // Dark glass identity — the wine backdrop read as "قرف" next to
+            // the liquid-glass keyboard; settings must share its world.
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(getColor(R.color.mozera_wine), getColor(R.color.mozera_plum), getColor(R.color.mozera_wine_deep))
+                intArrayOf(
+                    android.graphics.Color.rgb(26, 24, 31),
+                    android.graphics.Color.rgb(18, 17, 23),
+                    android.graphics.Color.rgb(12, 11, 15)
+                )
             )
             isFillViewport = true
             clipToPadding = false

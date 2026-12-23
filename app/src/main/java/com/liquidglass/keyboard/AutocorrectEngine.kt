@@ -14,20 +14,24 @@ internal object AutocorrectEngine {
         val normalized = KeyboardTextNormalizer.normalize(word)
         if (normalized.length < 3) return null
         val maxDistance = if (normalized.length >= 8) 2 else 1
+        // Length filter BEFORE distance: computing editDistance for the whole
+        // dictionary on every space/enter was the typing lag the user felt
+        // ("المسافة بتعلق والانتر بتعلق"). Only near-length candidates can
+        // ever win, so drop the rest first.
         val ranked = candidates.asSequence()
             .filter { candidate ->
                 candidate.isNotBlank() &&
                     candidate.none { it.isDigit() || it in "@._%+'-/" || it.isWhitespace() }
             }
             .distinctBy(KeyboardTextNormalizer::normalize)
+            .filter { candidate ->
+                val target = KeyboardTextNormalizer.normalize(candidate)
+                target != normalized && kotlin.math.abs(target.length - normalized.length) <= maxDistance
+            }
             .map { candidate ->
                 candidate to editDistance(normalized, KeyboardTextNormalizer.normalize(candidate))
             }
-            .filter { (candidate, distance) ->
-                val target = KeyboardTextNormalizer.normalize(candidate)
-                target != normalized && kotlin.math.abs(target.length - normalized.length) <= maxDistance &&
-                    distance in 1..maxDistance
-            }
+            .filter { (_, distance) -> distance in 1..maxDistance }
             .sortedBy { it.second }
             .take(2)
             .toList()

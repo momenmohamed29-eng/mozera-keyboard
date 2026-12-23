@@ -109,6 +109,17 @@ class LiquidGlassImeService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        // Refresh the enter/search glyph from the LIVE editor — a stale
+        // "search" key from a previous field caused crashes/confusion
+        // ("بدل ما يجيب لي زرار الانتر الاقيه جايب لي زرار البحث").
+        runCatching {
+            val action = (info?.imeOptions ?: currentInputEditorInfo?.imeOptions ?: 0) and
+                EditorInfo.IME_MASK_ACTION
+            val label = KeyboardLayoutPolicy.enterKeyLabel(action)
+            enterButton?.let { button ->
+                if (button.text != label) button.text = label
+            }
+        }
         // The keyboard must ALWAYS open on the letters page (user feedback
         // 2026-12-23: resuming on ?123 or a leftover panel is unacceptable).
         if (isSymbolsLayout || isSymbolsSecondPage || isClipboardPanelVisible ||
@@ -220,6 +231,9 @@ class LiquidGlassImeService : InputMethodService() {
     /** Clipboard thumbnails decode off the main thread — a panel full of
      *  screenshots used to jank (and fail silently into blank tiles). */
     private val imageExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
+    /** Live enter/search key — the label is refreshed on every input start so
+     *  a stale search glyph never shows in a chat (and vice versa). */
+    private var enterButton: TextView? = null
     private var lastRenderedSuggestions: List<KeyboardSuggestion> = emptyList()
     private var suggestionRequestId = 0
     private var languageIdentifier: LanguageIdentifier? = null
@@ -292,7 +306,13 @@ class LiquidGlassImeService : InputMethodService() {
             val chip = makeActionButton("") { }
             chip.visibility = View.GONE
             chip.textSize = 12f
-            suggestions.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { leftMargin = dp(2); rightMargin = dp(2) })
+            // One line, ellipsized, tall enough box — the strip must never
+            // clip glyphs again ("نصه بس اللي ظاهر").
+            chip.maxLines = 1
+            chip.ellipsize = android.text.TextUtils.TruncateAt.END
+            chip.includeFontPadding = false
+            chip.gravity = Gravity.CENTER
+            suggestions.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2); rightMargin = dp(2) })
             suggestionViews.add(chip)
         }
         suggestionScroll.addView(suggestions)
@@ -591,11 +611,15 @@ class LiquidGlassImeService : InputMethodService() {
                 ?: EditorInfo.IME_ACTION_UNSPECIFIED
         )
         val enterBtn = makeActionButton(enterLabel) {
-            val ic = currentInputConnection ?: return@makeActionButton
-            val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: 0
-            if (action != 0 && action != EditorInfo.IME_ACTION_NONE) {
-                ic.performEditorAction(action)
-            } else sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+            runCatching {
+                val ic = currentInputConnection ?: return@runCatching
+                val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: 0
+                if (action != 0 && action != EditorInfo.IME_ACTION_NONE) {
+                    ic.performEditorAction(action)
+                } else sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+            }.onFailure {
+                runCatching { sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER) }
+            }
         }.apply {
             textSize = 23f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -609,6 +633,7 @@ class LiquidGlassImeService : InputMethodService() {
             }
             elevation = dp(4).toFloat()
             contentDescription = "إدخال أو إرسال"
+            enterButton = this
         }
         bottomRow.layoutDirection = View.LAYOUT_DIRECTION_LTR
         val symbolsLabel = when {
@@ -822,13 +847,15 @@ class LiquidGlassImeService : InputMethodService() {
                 val before = currentInputConnection?.getTextBeforeCursor(160, 0)?.toString().orEmpty()
                 val boundary = before.lastOrNull()
                 if (boundary != null && (boundary.isWhitespace() || boundary in ".,;:!?؟،")) {
-                    PersonalLexiconPolicy.completedToken(before)?.let { token ->
-                        PersonalLexiconStore.learnCompletedToken(
-                            this,
-                            token,
-                            allowPersonalData = learnPersonalData,
-                            allowWords = learnWords
-                        )
+                    runCatching {
+                        PersonalLexiconPolicy.completedToken(before)?.let { token ->
+                            PersonalLexiconStore.learnCompletedToken(
+                                this,
+                                token,
+                                allowPersonalData = learnPersonalData,
+                                allowWords = learnWords
+                            )
+                        }
                     }
                 }
             }
@@ -953,10 +980,24 @@ class LiquidGlassImeService : InputMethodService() {
         val contextForeign = prefix.isEmpty() &&
             ((currentLanguage.isArabic && lastWordLatin) || (!currentLanguage.isArabic && lastWordArabic))
         val personalCandidates = if (prefix.isNotEmpty()) {
-            PersonalLexiconStore.completions(this, prefix)
+            runCatching { PersonalLexiconStore.completions(this, prefix) }.getOrDefault(emptyList())
         } else emptyList()
-        val immediate = if (contextForeign) emptyList()
-        else SmartSuggestionEngine.suggest(before, isArabic, personalCandidates)
+        // Stable first paint: mid-word shows the personal candidates only and
+        // the async dictionary pass upgrades the row once — no more chips
+        // flickering in and out ("اقتراح كل شوية بيقعد يظهر لي").
+        val afterSpace = before.lastOrNull()?.isWhitespace() == true
+        val immediate = when {
+            contextForeign -> emptyList()
+            afterSpace -> runCatching {
+                SmartSuggestionEngine.suggest(before, isArabic, emptyList())
+            }.getOrDefault(emptyList())
+            personalCandidates.isNotEmpty() -> personalCandidates.map {
+                KeyboardSuggestion(it, lastWord.length)
+            }
+            else -> runCatching {
+                SmartSuggestionEngine.suggest(before, isArabic, emptyList())
+            }.getOrDefault(emptyList())
+        }
         // The clipboard chip is ALWAYS the first slot (Gboard): copied text
         // surfaces in the strip even while word suggestions exist — it used
         // to appear only when nothing else matched, i.e. never.
@@ -976,7 +1017,9 @@ class LiquidGlassImeService : InputMethodService() {
                 } else currentInputConnection?.getTextBeforeCursor(100, 0)?.toString()
                 if (latest != before) return@completionsAsync
                 val merged = (personalCandidates + candidates).distinct()
-                renderSuggestions(SmartSuggestionEngine.suggest(before, isArabic, merged))
+                renderSuggestions(runCatching {
+                    SmartSuggestionEngine.suggest(before, isArabic, merged)
+                }.getOrDefault(emptyList()))
             }
         }
     }
@@ -1007,7 +1050,7 @@ class LiquidGlassImeService : InputMethodService() {
             chip.visibility = if (suggestion == null) View.GONE else View.VISIBLE
             if (index == mainIndex) {
                 chip.typeface = android.graphics.Typeface.DEFAULT_BOLD
-                chip.textSize = 13.5f
+                chip.textSize = 13f
             } else {
                 chip.typeface = android.graphics.Typeface.DEFAULT
                 chip.textSize = 12f
@@ -2022,12 +2065,18 @@ class LiquidGlassImeService : InputMethodService() {
         }
         val imageUri = firstItem?.uri
         if (hasImageMime && imageUri != null) {
-            if (saveClipboardImage(imageUri, showFeedback, forceImageImport) && isClipboardPanelVisible) {
-                needsInputViewRefresh = true
-                handler.post {
-                    if (isClipboardPanelVisible && isInputViewShown) {
-                        needsInputViewRefresh = false
-                        setInputView(onCreateInputView())
+            // Copying an image can read megabytes — off the main thread.
+            imageExecutor.execute {
+                val saved = runCatching {
+                    saveClipboardImage(imageUri, showFeedback, forceImageImport)
+                }.getOrDefault(false)
+                if (saved) {
+                    needsInputViewRefresh = true
+                    handler.post {
+                        if (isClipboardPanelVisible && isInputViewShown) {
+                            needsInputViewRefresh = false
+                            setInputView(onCreateInputView())
+                        }
                     }
                 }
             }
@@ -2178,16 +2227,18 @@ class LiquidGlassImeService : InputMethodService() {
                 val file = java.io.File(imageDir, name)
                 if (!file.exists()) return@forEach
                 val thumb = ImageView(this).apply {
-                    scaleType = ImageView.ScaleType.CENTER
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setPadding(dp(14), dp(14), dp(14), dp(14))
                     background = GradientDrawable().apply {
                         cornerRadius = dp(10).toFloat()
-                        setColor(Color.argb(0x22, 0xFF, 0xFF, 0xFF))
+                        setColor(Color.argb(0x30, 0x10, 0x12, 0x18))
                         setStroke(dp(1), Color.argb(0x55, 0xFF, 0xFF, 0xFF))
                     }
-                    // Placeholder first — a blank white tile reads as broken.
+                    // Dark placeholder — a light icon on faint fill read as a
+                    // solid white tile ("المشكلة زي ما هي").
                     setImageResource(android.R.drawable.ic_menu_gallery)
                     imageTintList = android.content.res.ColorStateList.valueOf(
-                        getColor(R.color.mozera_text_secondary)
+                        getColor(R.color.mozera_accent_soft)
                     )
                     contentDescription = "صورة من الحافظة"
                     setOnClickListener { insertClipboardImage(file) }
@@ -2197,6 +2248,7 @@ class LiquidGlassImeService : InputMethodService() {
                     thumb.post {
                         if (bm != null) {
                             thumb.imageTintList = null
+                            thumb.setPadding(0, 0, 0, 0)
                             thumb.scaleType = ImageView.ScaleType.CENTER_CROP
                             thumb.setImageBitmap(bm)
                         }
@@ -2317,8 +2369,18 @@ class LiquidGlassImeService : InputMethodService() {
             panel.addView(makeClipboardActionButton("＋ استيراد صورة من الحافظة الحالية") {
                 val clipUri = (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
                     .primaryClip?.getItemAt(0)?.uri
-                if (clipUri == null) showToolbarMessage("انسخ صورة أولاً، أو اختر صورة من الجهاز.")
-                else if (saveClipboardImage(clipUri, forceImport = true)) setInputView(onCreateInputView())
+                if (clipUri == null) {
+                    showToolbarMessage("انسخ صورة أولاً، أو اختر صورة من الجهاز.")
+                } else {
+                    imageExecutor.execute {
+                        val saved = runCatching {
+                            saveClipboardImage(clipUri, forceImport = true)
+                        }.getOrDefault(false)
+                        if (saved) handler.post {
+                            if (isClipboardPanelVisible) setInputView(onCreateInputView())
+                        }
+                    }
+                }
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)))
             if (imageFiles.isEmpty()) {
                 panel.addView(makeClipboardActionButton("＋ إضافة صورة من الجهاز") {
@@ -2342,14 +2404,15 @@ class LiquidGlassImeService : InputMethodService() {
                         background = glassKeyDrawable(false, false)
                     }
                     val preview = ImageView(this).apply {
-                        scaleType = ImageView.ScaleType.CENTER
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        setPadding(dp(14), dp(14), dp(14), dp(14))
                         background = GradientDrawable().apply {
                             cornerRadius = dp(8).toFloat()
-                            setColor(Color.argb(0x22, 0xFF, 0xFF, 0xFF))
+                            setColor(Color.argb(0x30, 0x10, 0x12, 0x18))
                         }
                         setImageResource(android.R.drawable.ic_menu_gallery)
                         imageTintList = android.content.res.ColorStateList.valueOf(
-                            getColor(R.color.mozera_text_secondary)
+                            getColor(R.color.mozera_accent_soft)
                         )
                         contentDescription = "صورة محفوظة في الحافظة الذكية"
                         setOnClickListener { insertClipboardImage(value) }
@@ -2370,6 +2433,7 @@ class LiquidGlassImeService : InputMethodService() {
                         preview.post {
                             if (bm != null) {
                                 preview.imageTintList = null
+                                preview.setPadding(0, 0, 0, 0)
                                 preview.scaleType = ImageView.ScaleType.CENTER_CROP
                                 preview.setImageBitmap(bm)
                             }
@@ -2649,6 +2713,7 @@ class LiquidGlassImeService : InputMethodService() {
                 inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
             }
             android.graphics.BitmapFactory.decodeFile(file.absolutePath, options)
+                ?.takeUnless { isUniformBitmap(it) }
         }.getOrNull()
     }
 
@@ -2670,7 +2735,9 @@ class LiquidGlassImeService : InputMethodService() {
         if (screenshotObserver != null) return
         val observer = object : android.database.ContentObserver(handler) {
             override fun onChange(selfChange: Boolean) {
-                importLatestScreenshot()
+                // MediaStore query + file copy NEVER on the IME main thread —
+                // this was freezing typing ("مفيش حاجه بتتكتب اصلا").
+                imageExecutor.execute { runCatching { importLatestScreenshot() } }
             }
         }
         runCatching {
@@ -2679,7 +2746,7 @@ class LiquidGlassImeService : InputMethodService() {
             )
         }
         screenshotObserver = observer
-        importLatestScreenshot()
+        imageExecutor.execute { runCatching { importLatestScreenshot() } }
     }
 
     private fun importLatestScreenshot() {
@@ -2714,6 +2781,25 @@ class LiquidGlassImeService : InputMethodService() {
         } catch (t: Throwable) { /* gallery unreadable: keep keyboard alive */ }
     }
 
+    /**
+     * A tile that decodes to a single flat color is a broken/blank source —
+     * never render it (the user saw solid white squares: "مشكلة الصور زي ما
+     * هي"). Real photos always have variance across sampled pixels.
+     */
+    private fun isUniformBitmap(bm: android.graphics.Bitmap?): Boolean {
+        if (bm == null || bm.width < 4 || bm.height < 4) return true
+        return try {
+            val w = bm.width
+            val h = bm.height
+            val first = bm.getPixel(1, 1)
+            intArrayOf(
+                bm.getPixel(w - 2, 1), bm.getPixel(1, h - 2), bm.getPixel(w - 2, h - 2),
+                bm.getPixel(w / 2, h / 2), bm.getPixel(w / 4, h / 4), bm.getPixel(w * 3 / 4, h * 3 / 4),
+                bm.getPixel(w / 2, h / 4), bm.getPixel(w / 2, h * 3 / 4)
+            ).all { it == first }
+        } catch (t: Throwable) { true }
+    }
+
     /** Downsampled thumbnail loader for the clipboard image row. */
     private fun decodeSampledBitmap(path: String, reqW: Int, reqH: Int): android.graphics.Bitmap? = try {
         val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -2724,7 +2810,7 @@ class LiquidGlassImeService : InputMethodService() {
         }
         android.graphics.BitmapFactory.decodeFile(
             path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
-        )
+        )?.takeUnless { isUniformBitmap(it) }
     } catch (t: Throwable) { null }
 
     /** Insert a stored clipboard image into the focused field (FileProvider URI + commitContent). */
@@ -2792,6 +2878,13 @@ class LiquidGlassImeService : InputMethodService() {
                 }
             } ?: throw IllegalStateException("تعذر قراءة الصورة المنسوخة")
             if (file.length() == 0L) throw IllegalStateException("ملف الصورة فارغ")
+            // Probe the saved pixels: a blank/flat source must never enter the
+            // grid (this is what produced the solid white tiles).
+            val probe = decodeSampledBitmap(file.absolutePath, 96, 96)
+            if (probe == null) {
+                file.delete()
+                throw IllegalStateException("تعذر قراءة الصورة المنسوخة")
+            }
             val images = (prefs.getStringSet("images", emptySet()) ?: emptySet()).toMutableSet()
             images.add(file.name)
             val pinned = prefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
@@ -2888,7 +2981,15 @@ class LiquidGlassImeService : InputMethodService() {
     }
 
     private fun showToolbarMessage(message: String) {
-        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
+        // Toasts must run on the main thread — saves/imports now report
+        // from the background image executor.
+        handler.post {
+            runCatching {
+                android.widget.Toast.makeText(
+                    this@LiquidGlassImeService, message, android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
     }
 
     // TextView avoids Android Button's per-label minimum widths and built-in insets.
@@ -3544,8 +3645,12 @@ class LiquidGlassImeService : InputMethodService() {
             contentDescription = description
             isClickable = true
             isFocusable = true
-            background = GlassMaterial.surfaceStateDrawable(this@LiquidGlassImeService, 12, true)
+            // Same identity as every other control — no lone silver buttons
+            // (mic / sparkle complained about as "سيلفر متفرق").
+            background = if (HonorGlassBridge.isAvailable()) clearGlassKeyDrawable(true)
+                else GlassMaterial.surfaceStateDrawable(this@LiquidGlassImeService, 12, true)
             elevation = dp(3).toFloat()
+            HonorGlassBridge.applyKeyMaterial(this, 12)
             setOnClickListener {
                 vibrateKey()
                 onClick()

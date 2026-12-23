@@ -23,9 +23,15 @@ internal object PersonalLexiconStore {
     private const val MAX_ENTRIES = 500
     private val lock = Any()
     @Volatile private var cached: MutableMap<String, PersonalEntry>? = null
+    // Keystore AES + prefs write on every completed word stalled space/enter
+    // on the IME main thread — learn in memory, persist in the background.
+    private val persistExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "MOZERA-Lexicon-Persist").apply { isDaemon = true }
+    }
 
     fun learnCompletedToken(context: Context, token: String, allowPersonalData: Boolean, allowWords: Boolean = true) {
         val kind = PersonalLexiconPolicy.classify(token, allowPersonalData, allowWords) ?: return
+        val snapshot: MutableMap<String, PersonalEntry>
         synchronized(lock) {
             val entries = load(context)
             val key = token.trim()
@@ -37,7 +43,10 @@ internal object PersonalLexiconStore {
                 .associateBy { it.value }
                 .toMutableMap()
             cached = trimmed
-            persist(context, trimmed)
+            snapshot = LinkedHashMap(trimmed)
+        }
+        persistExecutor.execute {
+            runCatching { persist(context, snapshot) }
         }
     }
 

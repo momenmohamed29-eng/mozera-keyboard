@@ -17,7 +17,7 @@
         <item name="colorSurfaceVariant">@color/mozera_plum</item>
         <item name="colorOnSurfaceVariant">@color/mozera_text_secondary</item>
         <item name="colorOutline">@color/mozera_glass_edge</item>
-        <item name="android:statusBarColor">@color/mozera_wine_deep</item>
+        <item name="android:statusBarColor">#16141A</item>
         <item name="android:navigationBarColor">@color/mozera_ink</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowBackground">@drawable/bg_liquid_glass_screen</item>
