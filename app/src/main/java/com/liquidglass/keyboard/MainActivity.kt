@@ -242,6 +242,54 @@ class MainActivity : AppCompatActivity() {
         appearance.addView(settingSwitch("اهتزاز خفيف عند الضغط", KeyboardPrefs.isHapticEnabled(this)) {
             KeyboardPrefs.setHapticEnabled(this, it)
         })
+        // LiquidGboard-style feel test (reference screenshot 070243): try
+        // each key type and type into a live field before saving settings.
+        appearance.addView(TextView(this).apply {
+            text = "جرّب الإحساس"
+            setTextColor(getColor(R.color.mozera_glass_highlight))
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(4), dp(10), dp(4), dp(4))
+        })
+        val feelRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        fun feelChip(label: String) = Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(textPrimary)
+            minHeight = dp(40)
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            background = GlassMaterial.surfaceStateDrawable(this@MainActivity, 16, true)
+            setOnClickListener {
+                if (KeyboardPrefs.isHapticEnabled(this@MainActivity)) {
+                    @Suppress("DEPRECATION")
+                    (getSystemService(VIBRATOR_SERVICE) as? android.os.Vibrator)
+                        ?.vibrate(android.os.VibrationEffect.createOneShot(18, 60))
+                }
+                android.widget.Toast.makeText(
+                    this@MainActivity, "إحساس: $label", android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        listOf("مفتاح", "مسافة", "حذف", "إدخال").forEach { label ->
+            feelRow.addView(feelChip(label), LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) })
+        }
+        appearance.addView(feelRow)
+        appearance.addView(EditText(this).apply {
+            hint = "اكتب هنا لتجربة الشكل والاهتزاز…"
+            setTextColor(textPrimary)
+            setHintTextColor(textSecondary)
+            textSize = 14f
+            minHeight = dp(52)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = GlassMaterial.surfaceStateDrawable(this@MainActivity, 16, true)
+        }, fullWidth().apply { topMargin = dp(6) })
         appearance.addView(actionButton("مدة الضغط المطوّل لإظهار الحروف البديلة", "⌛") {
             val durations = intArrayOf(
                 LongPressDurationPolicy.USE_SYSTEM_DEFAULT, 350, 450, 550, 650, 800, 1000
