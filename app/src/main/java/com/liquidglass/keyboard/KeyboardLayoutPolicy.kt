@@ -22,8 +22,10 @@ internal object KeyboardLayoutPolicy {
      * non-Arabic layouts always keep Western digits.
      */
     fun numberRowDigits(isArabic: Boolean, useArabicIndic: Boolean): List<String> = when {
-        isArabic && useArabicIndic -> listOf("٠", "٩", "٨", "٧", "٦", "٥", "٤", "٣", "٢", "١")
-        isArabic -> listOf("0", "9", "8", "7", "6", "5", "4", "3", "2", "1")
+        // Gboard keeps digits ascending left-to-right in BOTH languages when
+        // they are Latin; Arabic-Indic digits are ascending as well (user
+        // feedback 2026-12-23: "Arabic and English are the same, not mirrored").
+        isArabic && useArabicIndic -> listOf("١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩", "٠")
         else -> listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
     }
 
@@ -31,7 +33,7 @@ internal object KeyboardLayoutPolicy {
      * Label of the symbols key. Arabic keeps the shipped "?١٢٣" label;
      * English must show Western "?123" instead of Arabic-Indic digits.
      */
-    fun symbolsKeyLabel(isArabic: Boolean): String = if (isArabic) "?١٢٣" else "?123"
+    fun symbolsKeyLabel(isArabic: Boolean): String = if (isArabic) "؟١٢٣" else "?123"
 
     /**
      * Comma key label: the Arabic comma U+060C in Arabic layouts and the

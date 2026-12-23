@@ -18,17 +18,19 @@ class KeyboardLayoutPolicyTest {
     // --- Number row: requirements §2 exact orders ---
 
     @Test
-    fun arabicNumberRowUsesAgreedReversedWesternOrder() {
+    fun arabicNumberRowMatchesGboardAscendingWesternOrder() {
+        // Gboard: Latin digits ascend left-to-right in Arabic too (user
+        // feedback 2026-12-23 — "Arabic and English are the same").
         assertEquals(
-            listOf("0", "9", "8", "7", "6", "5", "4", "3", "2", "1"),
+            listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
             KeyboardLayoutPolicy.numberRowDigits(isArabic = true, useArabicIndic = false)
         )
     }
 
     @Test
-    fun arabicNumberRowUsesAgreedReversedArabicIndicOrder() {
+    fun arabicNumberRowUsesAscendingArabicIndicOrder() {
         assertEquals(
-            listOf("٠", "٩", "٨", "٧", "٦", "٥", "٤", "٣", "٢", "١"),
+            listOf("١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩", "٠"),
             KeyboardLayoutPolicy.numberRowDigits(isArabic = true, useArabicIndic = true)
         )
     }
@@ -70,8 +72,10 @@ class KeyboardLayoutPolicyTest {
     }
 
     @Test
-    fun symbolsKeyLabelKeepsArabicDigitsForArabic() {
-        assertEquals("?١٢٣", KeyboardLayoutPolicy.symbolsKeyLabel(isArabic = true))
+    fun symbolsKeyLabelUsesArabicQuestionMarkForArabic() {
+        // Direction follows the language: ؟ for Arabic, ? for English
+        // (user feedback 2026-12-23).
+        assertEquals("؟١٢٣", KeyboardLayoutPolicy.symbolsKeyLabel(isArabic = true))
     }
 
     // --- Comma key: label and committed output must agree per language ---

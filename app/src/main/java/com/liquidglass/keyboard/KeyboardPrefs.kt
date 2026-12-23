@@ -212,7 +212,11 @@ object KeyboardPrefs {
 
     /** Email addresses and phone numbers require a separate explicit opt-in. */
     fun isPersonalDataLearningEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_PERSONAL_DATA_LEARNING, false)
+        // Default ON like Gboard: the keyboard learns typed emails/phone
+        // numbers locally (user feedback 2026-12-23: "it should learn my
+        // email"). Storage stays encrypted and device-local; the settings
+        // toggle can turn it off.
+        prefs(context).getBoolean(KEY_PERSONAL_DATA_LEARNING, true)
 
     fun setPersonalDataLearningEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_PERSONAL_DATA_LEARNING, enabled).apply()

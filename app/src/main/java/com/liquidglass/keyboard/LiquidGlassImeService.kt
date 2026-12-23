@@ -753,20 +753,40 @@ class LiquidGlassImeService : InputMethodService() {
             }
     }
 
-    private fun isSensitiveEditor(): Boolean {
-        val editor = currentInputEditorInfo ?: return true
-        val inputType = editor.inputType
-        val variation = inputType and InputType.TYPE_MASK_VARIATION
-        val passwordField = variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+    private fun isPasswordField(): Boolean {
+        val editor = currentInputEditorInfo ?: return false
+        val variation = editor.inputType and InputType.TYPE_MASK_VARIATION
+        return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
             variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
             variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
             variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-        val noPersonalizedLearning =
-            editor.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0
-        return passwordField || noPersonalizedLearning
     }
 
+    private fun isSensitiveEditor(): Boolean {
+        val editor = currentInputEditorInfo ?: return true
+        val noPersonalizedLearning =
+            editor.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0
+        return isPasswordField() || noPersonalizedLearning
+    }
+
+    private var suggestionsDebouncePending = false
+
+    /**
+     * Coalesce suggestion refreshes: fast typing fires this on every commit
+     * and the synchronous prefix pass + IPC caused visible lag (user
+     * feedback 2026-12-23: "the space key hangs / typing feels broken").
+     * One delayed run per burst keeps the strip fresh without blocking keys.
+     */
     private fun updateSmartSuggestions() {
+        if (suggestionsDebouncePending) return
+        suggestionsDebouncePending = true
+        handler.postDelayed({
+            suggestionsDebouncePending = false
+            updateSmartSuggestionsNow()
+        }, 45)
+    }
+
+    private fun updateSmartSuggestionsNow() {
         val strip = suggestionStrip ?: return
         val toolbar = toolbarView ?: return
         suggestionRequestId += 1
@@ -2537,6 +2557,10 @@ class LiquidGlassImeService : InputMethodService() {
             margin = dp(KeyboardLayoutPolicy.POPUP_MARGIN_DP),
             gap = dp(KeyboardLayoutPolicy.POPUP_GAP_DP)
         )
+        // Force LTR on the popup: an RTL window would interpret Gravity.LEFT
+        // as the mirrored edge and show the popup beside the wrong keys
+        // (user feedback 2026-12-23: "popup appears somewhere else entirely").
+        choiceScroll.layoutDirection = View.LAYOUT_DIRECTION_LTR
         popup.showAtLocation(parent, Gravity.TOP or Gravity.LEFT, x, y)
         return KeyAlternativesPopup(popup, choiceScroll, optionViews) { selected ->
             commitKeyboardText(selected)
@@ -2831,8 +2855,12 @@ class LiquidGlassImeService : InputMethodService() {
     }
 
     private fun launchVoiceInput() {
-        if (isSensitiveEditor()) {
-            showToolbarMessage("الإملاء الصوتي غير متاح داخل الحقول الحساسة.")
+        // Voice is blocked only for password fields. IME_FLAG_NO_PERSONALIZED_
+        // LEARNING (common in search boxes) must NOT disable the mic — Gboard
+        // keeps voice available there (user feedback 2026-12-23: "the mic
+        // stopped working").
+        if (isPasswordField()) {
+            showToolbarMessage("الإملاء الصوتي غير متاح داخل كلمات المرور.")
             return
         }
         if (!KeyboardPrefs.isVoiceEnabled(this)) {
