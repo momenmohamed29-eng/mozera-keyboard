@@ -173,6 +173,7 @@ internal object HonorGlassBridge {
     /** Full liquid-glass material on a slab view (keyboard body / panel / popup). */
     private var cachedBody: Any? = null
 
+    @android.annotation.TargetApi(29)
     fun applyBodyMaterial(view: View, radiusDp: Int, dark: Boolean = true) {
         if (!isAvailable()) return
         try {
@@ -233,6 +234,7 @@ internal object HonorGlassBridge {
     private var cachedKey: Any? = null
     private var cachedKeyLifted = false
 
+    @android.annotation.TargetApi(29)
     fun applyKeyMaterial(view: View, radiusDp: Int) {
         if (!isAvailable()) return
         try {
@@ -270,6 +272,7 @@ internal object HonorGlassBridge {
         } catch (t: Throwable) { /* no-op */ }
     }
 
+    @android.annotation.TargetApi(29)
     private fun invokeMultiMask(blur: Any, colors: IntArray, mode: BlendMode) {
         val method = blurClass!!.methods.first {
             it.name == "setMultiMaskColors" && it.parameterTypes.size == 2
@@ -383,7 +386,7 @@ internal object HonorGlassBridge {
         }
         // Frosted lift over near-black restyles the keys' mask (Honor recipe).
         val liftWant = if (lifted) v < 0.18f else v < 0.10f
-            if (liftWant != lifted) {
+        if (liftWant != lifted) {
             val typing = SystemClock.uptimeMillis() - lastTouchAt < 700
             val hold = if (typing) 400L else 180L
             if (liftSince == 0L) liftSince = SystemClock.uptimeMillis()
