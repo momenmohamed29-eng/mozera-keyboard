@@ -240,17 +240,27 @@ internal object GlassMaterial {
                 float topGlint = exp(-pow((p.y - size.y * 0.16) / max(size.y * 0.13, 1.0), 2.0));
                 float sideGlint = exp(-pow((p.x - size.x * 0.22) / max(size.x * 0.30, 1.0), 2.0));
 
+                // LiquidGboard pressed-key lens: a soft radial brightening
+                // under the finger (keys are tapped near center) plus a dark
+                // outer edge band for depth.
+                float2 center = size * 0.5;
+                float lensR = max(min(size.x, size.y) * 0.38, 1.0);
+                float lens = exp(-pow(distance(p, center) / lensR, 2.0)) * press;
+                float darkBand = smoothstep(3.2, 0.4, abs(d)) * 0.30;
+
                 float body = (0.075 + 0.025 * emphasis + 0.055 * press);
                 float rim = edge * (0.17 + 0.18 * press + 0.035 * emphasis);
-                float inner = innerEdge * (0.045 + 0.025 * press);
-                float glare = topGlint * (0.055 + 0.045 * press) + sideGlint * 0.018;
+                float inner = innerEdge * (0.045 + 0.025 * press) + lens * 0.05;
+                float glare = topGlint * (0.055 + 0.045 * press) + sideGlint * 0.018 + lens * 0.10;
                 // opacity uniform (from the transparency slider) scales the
                 // WHOLE key so the slider has a visible effect end-to-end.
                 float a = clamp((body + rim + inner + glare) * mask * opacity, 0.0, 0.95);
 
                 // Neutral pearl glass: it borrows the scene's color instead of painting a solid key.
-                float3 pearl = mix(float3(0.86, 0.89, 0.93), float3(1.0, 1.0, 1.0), topGlint);
+                float3 pearl = mix(float3(0.86, 0.89, 0.93), float3(1.0, 1.0, 1.0), topGlint + lens * 0.35);
                 float3 rgb = pearl * a;
+                // Dark edge band (depth), applied inside the mask only.
+                rgb *= 1.0 - darkBand * mask * (1.0 - edge);
                 return half4(rgb, a);
             }
             """.trimIndent()
