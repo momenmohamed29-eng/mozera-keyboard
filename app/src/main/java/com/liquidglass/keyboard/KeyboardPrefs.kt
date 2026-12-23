@@ -35,6 +35,7 @@ object KeyboardPrefs {
     private const val KEY_FLOATING_MODE = "floating_mode"
     private const val KEY_FLOATING_X = "floating_offset_x"
     private const val KEY_FLOATING_Y = "floating_offset_y"
+    private const val KEY_FLOATING_SCALE = "floating_scale"
 
     fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -297,5 +298,13 @@ object KeyboardPrefs {
 
     fun setFloatingOffset(context: Context, x: Int, y: Int) {
         prefs(context).edit().putInt(KEY_FLOATING_X, x).putInt(KEY_FLOATING_Y, y).apply()
+    }
+
+    /** Width fraction of the screen used by the floating window (0.4–1.0). */
+    fun getFloatingScale(context: Context): Float =
+        prefs(context).getFloat(KEY_FLOATING_SCALE, 0.78f).coerceIn(0.4f, 1f)
+
+    fun setFloatingScale(context: Context, scale: Float) {
+        prefs(context).edit().putFloat(KEY_FLOATING_SCALE, scale.coerceIn(0.4f, 1f)).apply()
     }
 }

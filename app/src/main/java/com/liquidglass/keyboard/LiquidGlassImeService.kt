@@ -268,6 +268,12 @@ class LiquidGlassImeService : InputMethodService() {
         suggestionStrip = suggestions
         suggestionContainer = suggestionScroll
         topBar.addView(suggestionScroll, LinearLayout.LayoutParams(0, dp(40), 1f).apply { leftMargin = dp(4); rightMargin = dp(4) })
+        // Keep the mic pinned to the far end even when the suggestion strip
+        // is hidden: a weight-1 spacer preserves the gap so the mic and the
+        // quick-settings button never sit stuck together (user feedback
+        // 2026-12-23). Layout direction flips the pair per language:
+        // Arabic → mic left / quick right, English → quick left / mic right.
+        topBar.addView(View(this), LinearLayout.LayoutParams(0, dp(40), 1f))
         val microphoneButton = makeIconActionButton(R.drawable.ic_tool_mic, "الإملاء الصوتي") { launchVoiceInput() }
         topBar.addView(microphoneButton, LinearLayout.LayoutParams(dp(42), dp(40)))
         topBar.layoutDirection = if (currentLanguage.isArabic) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
@@ -600,9 +606,59 @@ class LiquidGlassImeService : InputMethodService() {
             }
         )
         if (!isEmojiPanelVisible) root.addView(bottomRow)
+        if (KeyboardPrefs.isFloatingMode(this)) {
+            root.addView(createFloatingBottomBar())
+        }
         updateSmartSuggestions()
 
         return root
+    }
+
+    /**
+     * Floating-mode control strip below the space row (user feedback
+     * 2026-12-23): drag anywhere on the wide handle to move the window,
+     * cycle the size with the size button, or dock with ▼.
+     */
+    private fun createFloatingBottomBar(): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = glassPanelDrawable(dp(12), true)
+        }
+        val drag = makeActionButton("⇄ اسحب للتحريك") {
+            // Tap does nothing; dragging on the handle moves the window.
+        }.apply {
+            contentDescription = "سحب لتحريك اللوحة العائمة"
+            textSize = 12f
+        }
+        attachFloatingDrag(drag)
+        bar.addView(drag, LinearLayout.LayoutParams(0, dp(34), 1f))
+        val size = makeActionButton("الحجم") {
+            val steps = floatArrayOf(0.55f, 0.65f, 0.78f, 0.92f)
+            val current = KeyboardPrefs.getFloatingScale(this)
+            val idx = steps.indexOfFirst { kotlin.math.abs(it - current) < 0.01f }
+                .let { if (it < 0) 2 else it }
+            val next = steps[(idx + 1) % steps.size]
+            KeyboardPrefs.setFloatingScale(this, next)
+            applyFloatingWindow()
+            setInputView(onCreateInputView())
+        }.apply {
+            textSize = 12f
+            contentDescription = "تغيير حجم اللوحة العائمة"
+        }
+        bar.addView(size, LinearLayout.LayoutParams(dp(64), dp(34)))
+        val dock = makeActionButton("▼") {
+            KeyboardPrefs.setFloatingMode(this, false)
+            KeyboardPrefs.setFloatingOffset(this, 0, 0)
+            applyFloatingWindow()
+            setInputView(onCreateInputView())
+        }.apply {
+            textSize = 14f
+            contentDescription = "إرجاع اللوحة إلى أسفل الشاشة"
+        }
+        bar.addView(dock, LinearLayout.LayoutParams(dp(44), dp(34)))
+        return bar
     }
 
     override fun onUpdateSelection(
@@ -2329,7 +2385,10 @@ class LiquidGlassImeService : InputMethodService() {
         val alternatives = when (key.lowercase()) {
             "ا" -> listOf("أ", "إ", "آ", "ٱ", "ء")
             "و" -> listOf("ؤ")
-            "ي" -> listOf("ى", "ئ", "ی")
+            // Gboard pre-selects the first entry as the default: for yā that
+            // is yā-with-hamza (ئ), so a long-press release commits it without
+            // sliding the finger (user feedback 2026-12-23).
+            "ي" -> listOf("ئ", "ى", "ی")
             "ه" -> listOf("ة", "ۀ")
             "ك" -> listOf("ک", "گ")
             "ة" -> listOf("ه", "ۀ")
@@ -2398,7 +2457,15 @@ class LiquidGlassImeService : InputMethodService() {
                 } else emptyList()
             }
         }.distinct()
-        if (alternatives.isEmpty()) return null
+        // Gboard-style: Arabic keys also offer their Latin equivalent as the
+        // last candidate, so the popup shows both scripts like Gboard.
+        val latin = arabicLatinEquivalent(key)
+        val candidates = if (latin != null && latin !in alternatives) {
+            alternatives + latin
+        } else {
+            alternatives
+        }
+        if (candidates.isEmpty()) return null
         // The original touch stream stays on the key after long-press. The popup
         // therefore tracks that same finger in screen coordinates instead of
         // waiting for a second tap on a popup button.
@@ -2415,7 +2482,7 @@ class LiquidGlassImeService : InputMethodService() {
                 setStroke(dp(1), Color.argb(0x66, 0xFF, 0xFF, 0xFF))
             }
         }
-        val optionViews = alternatives.map { alternative ->
+        val optionViews = candidates.map { alternative ->
             TextView(this).apply {
                 text = alternative
                 textSize = 16f
@@ -2477,13 +2544,27 @@ class LiquidGlassImeService : InputMethodService() {
         }
     }
 
+    /** Latin transliteration offered as the last popup candidate (Gboard-style). */
+    private fun arabicLatinEquivalent(key: String): String? = when (key) {
+        "ا", "أ", "إ", "آ" -> "a"
+        "ب" -> "b"; "ت" -> "t"; "ث" -> "th"; "ج" -> "j"; "ح" -> "h"; "خ" -> "kh"
+        "د" -> "d"; "ذ" -> "dh"; "ر" -> "r"; "ز" -> "z"; "س" -> "s"; "ش" -> "sh"
+        "ص" -> "s"; "ض" -> "d"; "ط" -> "t"; "ظ" -> "z"; "ع" -> "a"; "غ" -> "gh"
+        "ف" -> "f"; "ق" -> "q"; "ك" -> "k"; "ل" -> "l"; "م" -> "m"; "ن" -> "n"
+        "ه" -> "h"; "ة" -> "h"; "و" -> "w"; "ي" -> "y"; "ى" -> "y"
+        else -> null
+    }
+
     private class KeyAlternativesPopup(
         private val popup: PopupWindow,
         private val scrollView: HorizontalScrollView,
         private val options: List<TextView>,
         private val onCommit: (String) -> Unit
     ) {
-        private var selectedIndex = -1
+        // Gboard pre-selects the first candidate as the default (ا → أ,
+        // ي → ئ …): releasing without sliding commits it (user feedback
+        // 2026-12-23 — "no need to drag my finger to the choice").
+        private var selectedIndex = 0
         private var finished = false
         private var releasePending = false
         private var pendingRawX = 0f
@@ -2554,12 +2635,18 @@ class LiquidGlassImeService : InputMethodService() {
             else if (viewportX < 18) scrollView.scrollBy(-14, 0)
             val localX = viewportX + scrollView.scrollX
             val localY = rawY - location[1]
-            val nextIndex = options.indexOfFirst { option ->
+            // A finger that is not over any cell (still resting on the key
+            // below the popup) keeps the current selection instead of
+            // clearing it — releasing then commits the pre-selected default.
+            val overIndex = options.indexOfFirst { option ->
                 localX >= option.left && localX < option.right &&
                     localY >= option.top && localY < option.bottom
             }
-            if (nextIndex == selectedIndex) return
-            if (selectedIndex in options.indices) {
+            val nextIndex = if (overIndex >= 0) overIndex else selectedIndex
+            val alreadyStyled = nextIndex == selectedIndex &&
+                options.getOrNull(nextIndex)?.scaleX == 1.12f
+            if (alreadyStyled) return
+            if (selectedIndex in options.indices && selectedIndex != nextIndex) {
                 options[selectedIndex].alpha = 0.72f
                 options[selectedIndex].scaleX = 1f
                 options[selectedIndex].scaleY = 1f
@@ -3017,7 +3104,11 @@ class LiquidGlassImeService : InputMethodService() {
         }
         val dm = resources.displayMetrics
         if (KeyboardPrefs.isFloatingMode(this)) {
-            val width = FloatingKeyboardPolicy.windowWidthPx(dm.widthPixels, minPx = dp(260))
+            val width = FloatingKeyboardPolicy.windowWidthPx(
+                dm.widthPixels,
+                minPx = dp(260),
+                fraction = KeyboardPrefs.getFloatingScale(this)
+            )
             val (savedX, savedY) = KeyboardPrefs.getFloatingOffset(this)
             val (x, y) = FloatingKeyboardPolicy.clampOffset(
                 x = savedX,
@@ -3045,22 +3136,10 @@ class LiquidGlassImeService : InputMethodService() {
 
     /** Grip + dock controls inserted at the start of the toolbar when floating. */
     private fun floatingToolbarControls(): List<View> {
-        if (!KeyboardPrefs.isFloatingMode(this)) return emptyList()
-        val grip = makeActionButton("≡") { }.apply {
-            contentDescription = "تحريك اللوحة العائمة"
-            textSize = 16f
-        }
-        attachFloatingDrag(grip)
-        val dock = makeActionButton("▼") {
-            KeyboardPrefs.setFloatingMode(this, false)
-            KeyboardPrefs.setFloatingOffset(this, 0, 0)
-            applyFloatingWindow()
-            setInputView(onCreateInputView())
-        }.apply {
-            contentDescription = "إرجاع اللوحة إلى أسفل الشاشة"
-            textSize = 16f
-        }
-        return listOf(grip, dock)
+        // Drag and dock moved to the dedicated bottom strip below the space
+        // row (user feedback 2026-12-23: drag from under the space bar, and
+        // the toolbar ends must stay free for the mic / quick-settings pair).
+        return emptyList()
     }
 
     /**

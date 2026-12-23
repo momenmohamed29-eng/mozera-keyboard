@@ -193,6 +193,7 @@ class MainActivity : AppCompatActivity() {
         addSlider(appearance, "شفافية الزجاج في التطبيق ولوحة المفاتيح", KeyboardPrefs.getGlassOpacity(this), 0, 100, "%") {
             KeyboardPrefs.setGlassOpacity(this, it)
             refreshLiveKeyboardPreview()
+            notifyKeyboardSettingsChanged()
         }
         // Native background blur is requested by the IME window when supported.
         // Its availability is managed by Android at runtime; transparency remains user-adjustable here.

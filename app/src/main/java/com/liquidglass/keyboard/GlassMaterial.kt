@@ -240,11 +240,13 @@ internal object GlassMaterial {
                 float topGlint = exp(-pow((p.y - size.y * 0.16) / max(size.y * 0.13, 1.0), 2.0));
                 float sideGlint = exp(-pow((p.x - size.x * 0.22) / max(size.x * 0.30, 1.0), 2.0));
 
-                float body = (0.075 + 0.025 * emphasis + 0.055 * press) * opacity;
+                float body = (0.075 + 0.025 * emphasis + 0.055 * press);
                 float rim = edge * (0.17 + 0.18 * press + 0.035 * emphasis);
                 float inner = innerEdge * (0.045 + 0.025 * press);
                 float glare = topGlint * (0.055 + 0.045 * press) + sideGlint * 0.018;
-                float a = clamp((body + rim + inner + glare) * mask, 0.0, 0.68);
+                // opacity uniform (from the transparency slider) scales the
+                // WHOLE key so the slider has a visible effect end-to-end.
+                float a = clamp((body + rim + inner + glare) * mask * opacity, 0.0, 0.95);
 
                 // Neutral pearl glass: it borrows the scene's color instead of painting a solid key.
                 float3 pearl = mix(float3(0.86, 0.89, 0.93), float3(1.0, 1.0, 1.0), topGlint);
@@ -310,7 +312,10 @@ internal object GlassMaterial {
 /** Pure alpha math is kept separate so its behavior can be unit-tested. */
 internal object GlassMaterialMath {
     fun adjustedAlpha(baseAlpha: Int, transparency: Int): Int {
-        val multiplier = 1.55f - (transparency.coerceIn(0, 100) / 100f)
+        // transparency0 → full opacity,100 →15% of the base alpha. The old
+        // curve (1.55 - t) barely moved the visible range, which made the
+        // settings slider feel dead (user feedback 2026-12-23).
+        val multiplier = 1f - 0.85f * (transparency.coerceIn(0, 100) / 100f)
         return (baseAlpha.coerceIn(0, 255) * multiplier).toInt().coerceIn(0, 255)
     }
 }
