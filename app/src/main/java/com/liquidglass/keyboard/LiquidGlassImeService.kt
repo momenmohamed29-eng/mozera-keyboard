@@ -2730,6 +2730,11 @@ class LiquidGlassImeService : InputMethodService() {
         // as the mirrored edge and show the popup beside the wrong keys
         // (user feedback 2026-12-23: "popup appears somewhere else entirely").
         choiceScroll.layoutDirection = View.LAYOUT_DIRECTION_LTR
+        if (!KeyboardPrefs.isReducedMotionEnabled(this)) {
+            // reduced_motion pref gates the popup fade (dead-option wiring).
+            choiceScroll.alpha = 0f
+            choiceScroll.animate().alpha(1f).setDuration(130).start()
+        }
         popup.showAtLocation(parent, Gravity.TOP or Gravity.LEFT, x, y)
         return KeyAlternativesPopup(popup, choiceScroll, optionViews) { selected ->
             commitKeyboardText(selected)
@@ -3257,7 +3262,10 @@ class LiquidGlassImeService : InputMethodService() {
         runCatching {
             imeWindow.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             val blurAvailable = getSystemService(android.view.WindowManager::class.java).isCrossWindowBlurEnabled
-            imeWindow.setBackgroundBlurRadius(if (blurAvailable) dp(42) else 0)
+            // glass_blur pref (0-80) is the live blur radius;0 disables the
+            // background blur entirely (dead-option wiring, 2026-12-23).
+            val blurRadius = if (blurAvailable) dp(KeyboardPrefs.getGlassBlur(this)) else 0
+            imeWindow.setBackgroundBlurRadius(blurRadius)
             imeWindow.clearFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
             imeWindow.setDimAmount(0f)
         }

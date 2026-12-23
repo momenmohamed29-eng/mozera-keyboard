@@ -195,6 +195,14 @@ class MainActivity : AppCompatActivity() {
             refreshLiveKeyboardPreview()
             notifyKeyboardSettingsChanged()
         }
+        addSlider(appearance, "ضبابية الخلفية الزجاجية (0 = إيقاف)", KeyboardPrefs.getGlassBlur(this), 0, 80, " dp") {
+            KeyboardPrefs.setGlassBlur(this, it)
+            notifyKeyboardSettingsChanged()
+        }
+        appearance.addView(settingSwitch("تقليل الحركات والتأثيرات", KeyboardPrefs.isReducedMotionEnabled(this)) {
+            KeyboardPrefs.setReducedMotionEnabled(this, it)
+            notifyKeyboardSettingsChanged()
+        })
         // Native background blur is requested by the IME window when supported.
         // Its availability is managed by Android at runtime; transparency remains user-adjustable here.
         appearance.addView(actionButton("نمط شكل المفاتيح", "◈") {
