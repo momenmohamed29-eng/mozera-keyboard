@@ -109,6 +109,18 @@ class LiquidGlassImeService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        // The keyboard must ALWAYS open on the letters page (user feedback
+        // 2026-12-23: resuming on ?123 or a leftover panel is unacceptable).
+        if (isSymbolsLayout || isSymbolsSecondPage || isClipboardPanelVisible ||
+            isTranslationLangSheetVisible || isEmojiPanelVisible
+        ) {
+            isSymbolsLayout = false
+            isSymbolsSecondPage = false
+            isClipboardPanelVisible = false
+            isTranslationLangSheetVisible = false
+            isEmojiPanelVisible = false
+            handler.post { setInputView(onCreateInputView()) }
+        }
         if (!clipboardListenerRegistered) {
             clipboardManager.addPrimaryClipChangedListener(clipboardChangeListener)
             clipboardListenerRegistered = true
@@ -131,6 +143,7 @@ class LiquidGlassImeService : InputMethodService() {
         }
     }
     override fun onFinishInputView(finishingInput: Boolean) {
+        dismissKeyPreview()
         if (isTranslationPanelVisible) finishLiveTranslation()
         if (clipboardListenerRegistered) {
             runCatching { clipboardManager.removePrimaryClipChangedListener(clipboardChangeListener) }
@@ -282,31 +295,40 @@ class LiquidGlassImeService : InputMethodService() {
         topBar.layoutDirection = if (currentLanguage.isArabic) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
         toolbarView = topBar
 
-        // Translation is a compact composer above the unchanged toolbar.
-        // Language sheet replaces the composer while open; it must also fold
-        // away whenever the translation panel itself closes.
+        // The clipboard REPLACES the whole keyboard, Gboard-style: while it
+        // is open the composer, toolbar and key rows stay hidden and the
+        // panel fills the entire input area (user feedback: the old strip
+        // was too small to read or use).
         if (isTranslationLangSheetVisible && !isTranslationPanelVisible) {
             isTranslationLangSheetVisible = false
         }
-        if (isTranslationLangSheetVisible) {
-            root.addView(createTranslationLanguageSheet())
-        } else if (isTranslationPanelVisible) {
-            root.addView(createTranslationPanel())
+        if (!isClipboardPanelVisible) {
+            if (isTranslationLangSheetVisible) {
+                root.addView(createTranslationLanguageSheet())
+            } else if (isTranslationPanelVisible) {
+                root.addView(createTranslationPanel())
+            }
+            root.addView(topBar)
         }
-        root.addView(topBar)
 
-        if (isQuickSettingsVisible) {
+        if (isQuickSettingsVisible && !isClipboardPanelVisible) {
             root.addView(createQuickSettingsPanel())
         }
         if (isClipboardPanelVisible) {
-            root.addView(createClipboardPanel())
+            root.addView(
+                createClipboardPanel(),
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+                )
+            )
         }
-        if (isVoicePanelVisible) {
-            root.addView(createVoicePanel())
-        }
-        if (isEmojiPanelVisible) {
-            root.addView(createEmojiPanel())
-        } else if (isStickerPanelVisible) {
+        if (!isClipboardPanelVisible) {
+            if (isVoicePanelVisible) {
+                root.addView(createVoicePanel())
+            }
+            if (isEmojiPanelVisible) {
+                root.addView(createEmojiPanel())
+            } else if (isStickerPanelVisible) {
             val stickerPanel = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
@@ -324,6 +346,7 @@ class LiquidGlassImeService : InputMethodService() {
                 })
             }
             root.addView(stickerPanel)
+            }
         }
 
         val keysContainer = LinearLayout(this).apply {
@@ -447,7 +470,7 @@ class LiquidGlassImeService : InputMethodService() {
             keysContainer.addView(rowLayout)
         }
 
-        if (!isEmojiPanelVisible) root.addView(keysContainer)
+        if (!isEmojiPanelVisible && !isClipboardPanelVisible) root.addView(keysContainer)
 
         val bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -572,14 +595,12 @@ class LiquidGlassImeService : InputMethodService() {
             elevation = dp(4).toFloat()
             contentDescription = "إدخال أو إرسال"
         }
-        val emojiBtn = makeIconActionButton(R.drawable.ic_tool_emoji, "الإيموجي") {
-            isEmojiPanelVisible = !isEmojiPanelVisible
-            setInputView(onCreateInputView())
-        }
         bottomRow.layoutDirection = View.LAYOUT_DIRECTION_LTR
         val symbolsLabel = when {
             !isSymbolsLayout -> KeyboardLayoutPolicy.symbolsKeyLabel(currentLanguage.isArabic)
-            isSymbolsSecondPage -> "ABC"
+            // Gboard labels the letters key with the language's own script
+            // (ABC on English, أ ب ج on Arabic).
+            isSymbolsSecondPage -> if (currentLanguage.isArabic) "أ ب ج" else "ABC"
             else -> "=\\<"
         }
         val symbolsButton = makeActionButton(symbolsLabel) {
@@ -611,20 +632,27 @@ class LiquidGlassImeService : InputMethodService() {
             if (KeyboardPrefs.getLanguageButtonAction(this) == "picker") showLanguagePicker()
             else switchPrimaryLanguage()
         }
-        val commaButton = makeKeyButton(KeyboardLayoutPolicy.commaKeyLabel(currentLanguage.isArabic)) {
-            commitKeyboardText(KeyboardLayoutPolicy.commaKeyOutput(currentLanguage.isArabic))
-        }.apply { contentDescription = "فاصلة"; textSize = 18f }
+        // Gboard bottom row (user feedback 2026-12-23): the comma and emoji
+        // live in ONE key on the LEFT — a short tap types the comma, holding
+        // it opens the emoji panel — followed by the globe, space, period
+        // and the action key. The standalone right-side emoji key is gone.
+        val commaEmojiButton = makeKeyButton(
+            KeyboardLayoutPolicy.commaKeyLabel(currentLanguage.isArabic),
+            onClick = {
+                commitKeyboardText(KeyboardLayoutPolicy.commaKeyOutput(currentLanguage.isArabic))
+            },
+            onLongPress = {
+                isEmojiPanelVisible = true
+                setInputView(onCreateInputView())
+            }
+        ).apply { contentDescription = "فاصلة — مطولاً لإيموجي"; textSize = 18f }
         val periodButton = makeKeyButton(".") {
             commitKeyboardText(".")
         }.apply { contentDescription = "نقطة"; textSize = 18f }
         bottomRow.addView(symbolsButton, LinearLayout.LayoutParams(dp(54), ViewGroup.LayoutParams.MATCH_PARENT))
+        bottomRow.addView(commaEmojiButton, LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.MATCH_PARENT))
         bottomRow.addView(languageButton, LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.MATCH_PARENT))
         bottomRow.addView(spaceBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 3.2f))
-        bottomRow.addView(commaButton, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.MATCH_PARENT))
-        // Gboard-style right cluster: comma stays a plain comma, the emoji key
-        // sits between comma and period, period stays right before enter
-        // (user feedback 2026-12-23).
-        bottomRow.addView(emojiBtn, LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.MATCH_PARENT))
         bottomRow.addView(periodButton, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.MATCH_PARENT))
         bottomRow.addView(
             enterBtn,
@@ -632,8 +660,8 @@ class LiquidGlassImeService : InputMethodService() {
                 marginStart = dp(KeyboardLayoutPolicy.ENTER_GAP_DP)
             }
         )
-        if (!isEmojiPanelVisible) root.addView(bottomRow)
-        if (KeyboardPrefs.isFloatingMode(this)) {
+        if (!isEmojiPanelVisible && !isClipboardPanelVisible) root.addView(bottomRow)
+        if (KeyboardPrefs.isFloatingMode(this) && !isClipboardPanelVisible) {
             root.addView(createFloatingBottomBar())
         }
         updateSmartSuggestions()
@@ -641,7 +669,9 @@ class LiquidGlassImeService : InputMethodService() {
         // One-handed dock (repair group 4): shrink the keyboard to a screen
         // side with a chevron to restore full width — Gboard-style.
         val oneHandMode = KeyboardPrefs.getOneHandMode(this)
-        if (oneHandMode == OneHandModePolicy.OFF || KeyboardPrefs.isFloatingMode(this)) {
+        if (oneHandMode == OneHandModePolicy.OFF || KeyboardPrefs.isFloatingMode(this) ||
+            isClipboardPanelVisible
+        ) {
             return root
         }
         val wrapper = FrameLayout(this).apply {
@@ -1529,7 +1559,11 @@ class LiquidGlassImeService : InputMethodService() {
             if (source.isBlank()) clearLiveComposition()
             return
         }
-        if (isSensitiveEditor() || !KeyboardPrefs.isTranslationEnabled(this)) return
+        // Never block on the NO_PERSONALIZED_LEARNING flag: search boxes
+        // (Honor AI search, browser bars) set it, and Gboard still translates
+        // there — that gate made live translation dead in every search field
+        // (user feedback: "no translation works at all").
+        if (isPasswordField() || !KeyboardPrefs.isTranslationEnabled(this)) return
         val connection = translationInputConnection ?: currentInputConnection ?: return
         translationInputConnection = connection
         // Keep a safe source-text fallback in the chat field while the
@@ -1591,7 +1625,19 @@ class LiquidGlassImeService : InputMethodService() {
                 }
             }
         ).also { liveTranslationController = it }
-        controller.request(source, resolveTranslationSource(source), translationTargetLanguage)
+        controller.request(source, resolveTranslationSource(source), resolveTranslationTarget(source))
+    }
+
+    /**
+     * The stored target defaults to "auto", which ML Kit cannot translate to.
+     * Until the user picks a language, auto means "the other side": Arabic
+     * input translates to English and everything else to Arabic — the same
+     * out-of-the-box behaviour as Gboard.
+     */
+    private fun resolveTranslationTarget(source: String): String {
+        val pref = translationTargetLanguage
+        if (pref != "auto") return pref
+        return if (resolveTranslationSource(source) == "ar") "en" else "ar"
     }
 
     private fun resolveTranslationSource(source: String): String {
@@ -2601,13 +2647,15 @@ class LiquidGlassImeService : InputMethodService() {
         )
     }
 
-    private fun makeKeyButton(text: String, onClick: () -> Unit): TextView =
-        makeGlassKey(text, false, onClick)
+    // onLongPress comes BEFORE onClick so existing trailing-lambda calls
+    // (makeKeyButton(x) { ... }) keep binding to onClick.
+    private fun makeKeyButton(text: String, onLongPress: (() -> Unit)? = null, onClick: () -> Unit): TextView =
+        makeGlassKey(text, false, onClick, onLongPress)
 
     private fun makeUtilityKey(text: String, onClick: () -> Unit): TextView =
-        makeGlassKey(text, true, onClick)
+        makeGlassKey(text, true, onClick, null)
 
-    private fun makeGlassKey(text: String, utility: Boolean, onClick: () -> Unit): TextView {
+    private fun makeGlassKey(text: String, utility: Boolean, onClick: () -> Unit, onLongPress: (() -> Unit)?): TextView {
         return TextView(this).apply {
             this.text = text
             textSize = if (utility) 19f else 19f
@@ -2632,11 +2680,20 @@ class LiquidGlassImeService : InputMethodService() {
             var alternativePopup: KeyAlternativesPopup? = null
             val longPressAction = Runnable {
                 if (isPressed && !touchCancelled) {
-                    val popup = showKeyAlternatives(this, text.toString())
-                    if (popup != null) {
+                    dismissKeyPreview()
+                    if (onLongPress != null) {
+                        // Custom hold behaviour (Gboard: holding the comma
+                        // key opens emoji) — consume the press so no
+                        // character is committed on release.
                         longPressTriggered = true
-                        alternativePopup = popup
-                        popup.selectAt(lastRawX, lastRawY)
+                        onLongPress()
+                    } else {
+                        val popup = showKeyAlternatives(this, text.toString())
+                        if (popup != null) {
+                            longPressTriggered = true
+                            alternativePopup = popup
+                            popup.selectAt(lastRawX, lastRawY)
+                        }
                     }
                 }
             }
@@ -2656,6 +2713,11 @@ class LiquidGlassImeService : InputMethodService() {
                         touchCancelled = false
                         alternativePopup = null
                         view.isPressed = true
+                        // Gboard-style key preview: the pressed character
+                        // floats directly above its own key from the very
+                        // first touch (user feedback: single tap must show
+                        // the letter above the letter).
+                        showKeyPreview(view, text.toString())
                         // LiquidGboard-style spring press: the key dips while
                         // held (skipped when reduced motion is on).
                         if (!KeyboardPrefs.isReducedMotionEnabled(this@LiquidGlassImeService)) {
@@ -2673,6 +2735,7 @@ class LiquidGlassImeService : InputMethodService() {
                     }
                     MotionEvent.ACTION_POINTER_DOWN -> {
                         handler.removeCallbacks(longPressAction)
+                        dismissKeyPreview()
                         alternativePopup?.finish(commitSelection = false)
                         alternativePopup = null
                         touchCancelled = true
@@ -2689,12 +2752,14 @@ class LiquidGlassImeService : InputMethodService() {
                             kotlin.math.abs(event.rawY - downRawY) > touchSlop
                         ) {
                             handler.removeCallbacks(longPressAction)
+                            dismissKeyPreview()
                             view.isPressed = false
                         }
                         true
                     }
                     MotionEvent.ACTION_UP -> {
                         handler.removeCallbacks(longPressAction)
+                        dismissKeyPreview()
                         view.isPressed = false
                         view.animate().scaleX(1f).scaleY(1f).setDuration(90).start()
                         if (touchCancelled) {
@@ -2736,6 +2801,72 @@ class LiquidGlassImeService : InputMethodService() {
         }
     }
 
+    private var keyPreviewPopup: PopupWindow? = null
+
+    /**
+     * Gboard-style single-tap preview: the pressed character floats in a
+     * small dark chip directly above its own key the moment the finger
+     * lands (user feedback: the preview must sit ABOVE the letter, never
+     * beside it, and must not require a long press).
+     */
+    private fun showKeyPreview(anchor: View, label: String) {
+        dismissKeyPreview()
+        if (label.isBlank() || label.length > 3) return
+        val chip = TextView(this).apply {
+            text = label
+            textSize = 22f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setTextColor(getColor(R.color.mozera_text_primary))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.argb(0xF2, 0x14, 0x14, 0x18))
+                setStroke(dp(1), Color.argb(0x66, 0xFF, 0xFF, 0xFF))
+            }
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
+        chip.measure(
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val popupWidth = chip.measuredWidth.coerceAtLeast(dp(44))
+        val popupHeight = chip.measuredHeight.coerceAtLeast(dp(44))
+        val parent = anchor.rootView
+        val location = IntArray(2)
+        anchor.getLocationInWindow(location)
+        val (x, y) = KeyboardLayoutPolicy.popupPosition(
+            anchorLeft = location[0],
+            anchorTop = location[1],
+            anchorWidth = anchor.width,
+            anchorHeight = anchor.height,
+            popupWidth = popupWidth,
+            popupHeight = popupHeight,
+            parentWidth = parent.width,
+            parentHeight = parent.height,
+            margin = dp(KeyboardLayoutPolicy.POPUP_MARGIN_DP),
+            gap = dp(KeyboardLayoutPolicy.POPUP_GAP_DP)
+        )
+        val popup = PopupWindow(chip, popupWidth, popupHeight, false).apply {
+            isTouchable = false
+            isOutsideTouchable = false
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            elevation = dp(14).toFloat()
+            isClippingEnabled = true
+        }
+        val windowIsRtl = parent.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        val xFinal = if (windowIsRtl) parent.width - x - popupWidth else x
+        val gravity = if (windowIsRtl) Gravity.TOP or Gravity.RIGHT else Gravity.TOP or Gravity.LEFT
+        popup.showAtLocation(parent, gravity, xFinal, y)
+        keyPreviewPopup = popup
+    }
+
+    private fun dismissKeyPreview() {
+        val popup = keyPreviewPopup ?: return
+        keyPreviewPopup = null
+        runCatching { popup.dismiss() }
+    }
+
     private fun showKeyAlternatives(anchor: View, key: String): KeyAlternativesPopup? {
         val alternatives = when (key.lowercase()) {
             // Comma and period are plain keys — no long-press popup
@@ -2774,56 +2905,50 @@ class LiquidGlassImeService : InputMethodService() {
             "ل" -> listOf("لا", "لأ", "لإ", "لآ")
             "ث" -> listOf("ذ")
             "ز" -> listOf("ژ")
-            // Every Latin letter has a long-press popup. Include common
-            // accented forms plus the conventional number/symbol alternates.
-            "a" -> listOf("á", "à", "â", "ä", "ã", "å", "æ", "ā", "@")
-            "b" -> listOf("ḃ", "ɓ", "2")
-            "c" -> listOf("ç", "ć", "č", "ĉ", "ċ", "3")
-            "d" -> listOf("ď", "đ", "ð", "ḋ", "$")
-            "e" -> listOf("é", "è", "ê", "ë", "ē", "ė", "ę", "3")
-            "f" -> listOf("ƒ", "ḟ", "%")
-            "g" -> listOf("ğ", "ġ", "ģ", "ǧ", "&")
-            "h" -> listOf("ħ", "ĥ", "ḧ", "-")
-            "i" -> listOf("í", "ì", "î", "ï", "ī", "į", "ı", "8")
-            "j" -> listOf("ĵ", "ǰ", "+")
-            "k" -> listOf("ķ", "ḱ", "k", "(")
-            "l" -> listOf("ł", "ľ", "ĺ", "ļ", ")")
-            "m" -> listOf("ḿ", "ṁ", "/")
-            "n" -> listOf("ñ", "ń", "ň", "ņ", "ŋ", "?")
-            "o" -> listOf("ó", "ò", "ô", "ö", "õ", "ø", "ō", "œ", "9")
-            "p" -> listOf("ṕ", "ṗ", "þ", "0")
-            "q" -> listOf("1", "q́", "ɋ")
-            "r" -> listOf("ŕ", "ř", "ŗ", "4")
-            "s" -> listOf("ß", "š", "ś", "ŝ", "ş", "#")
-            "t" -> listOf("ť", "ţ", "ț", "ŧ", "5")
-            "u" -> listOf("ú", "ù", "û", "ü", "ū", "ů", "ű", "ų", "7")
-            "v" -> listOf("ṽ", "ṿ", "6")
-            "w" -> listOf("ŵ", "ẅ", "ẃ", "ẁ", "2")
-            "x" -> listOf("ẋ", "ẍ", "×")
-            "y" -> listOf("ý", "ÿ", "ŷ", "ỳ", "6")
-            "z" -> listOf("ž", "ź", "ż", "ƶ", "*")
+            // Gboard's exact Latin long-press sets — accents only, no extra
+            // digits or symbols bolted on (user feedback: "copy Gboard's
+            // popup characters exactly, add nothing of your own").
+            "a" -> listOf("à", "á", "â", "ã", "ä", "å", "ā", "ă", "ą")
+            "b" -> listOf("ḃ", "ɓ")
+            "c" -> listOf("ç", "ć", "č", "ĉ", "ċ")
+            "d" -> listOf("ď", "đ", "ð")
+            "e" -> listOf("è", "é", "ê", "ë", "ē", "ė", "ę")
+            "f" -> listOf("ƒ", "ḟ")
+            "g" -> listOf("ĝ", "ğ", "ġ", "ģ")
+            "h" -> listOf("ĥ", "ħ", "ḧ")
+            "i" -> listOf("ì", "í", "î", "ï", "ī", "į", "ı")
+            "j" -> listOf("ĵ", "ǰ")
+            "k" -> listOf("ķ", "ǩ")
+            "l" -> listOf("ĺ", "ļ", "ľ", "ł")
+            "m" -> listOf("ḿ", "ṁ")
+            "n" -> listOf("ñ", "ń", "ň", "ņ", "ŋ")
+            "o" -> listOf("ò", "ó", "ô", "õ", "ö", "ø", "ō", "ő", "œ")
+            "p" -> listOf("ṕ", "ṗ", "þ")
+            "q" -> listOf("ɋ")
+            "r" -> listOf("ŕ", "ř", "ŗ")
+            "s" -> listOf("ß", "ś", "ŝ", "š", "ş")
+            "t" -> listOf("ţ", "ť", "ț", "ŧ")
+            "u" -> listOf("ù", "ú", "û", "ü", "ū", "ů", "ű", "ų")
+            "v" -> listOf("ṽ", "ṿ")
+            "w" -> listOf("ŵ", "ẅ", "ẃ", "ẁ")
+            "x" -> listOf("ẋ", "ẍ")
+            "y" -> listOf("ý", "ÿ", "ŷ")
+            "z" -> listOf("ź", "ż", "ž")
             "?" -> listOf("؟", "¿")
-            "،" -> listOf("؛", ",", "؟")
-            "," -> listOf("،", "؛")
-            "." -> listOf("…", "٫", "٬", "َ", "ُ", "ِ", "ّ", "ْ", "ً", "ٌ", "ٍ")
-            "+" -> listOf("±", "÷", "×", "−")
+            "!" -> listOf("¡")
+            "-" -> listOf("–", "—")
+            "$" -> listOf("₹", "€", "£", "¥", "₩", "₪", "₦")
+            "'" -> listOf("'", "'", "‚")
+            "\"" -> listOf("\u201C", "\u201D", "\u201E", "\u00AB", "\u00BB")
+            "1" -> listOf("¹", "½", "¼")
+            "2" -> listOf("²", "⅔", "¾")
+            "3" -> listOf("³", "⅓", "⅔")
+            "+" -> listOf("±")
             "=" -> listOf("≠", "≈", "≤", "≥")
-            "%" -> listOf("‰", "٪")
-            "!" -> listOf("¡", "‼")
-            else -> {
-                if (key.firstOrNull()?.let { Character.UnicodeBlock.of(it) == Character.UnicodeBlock.ARABIC } == true) {
-                    listOf(key + "َ", key + "ُ", key + "ِ", key + "ّ", key + "ْ")
-                } else emptyList()
-            }
+            "%" -> listOf("‰")
+            else -> emptyList()
         }.distinct()
-        // Gboard-style: Arabic keys also offer their Latin equivalent as the
-        // last candidate, so the popup shows both scripts like Gboard.
-        val latin = arabicLatinEquivalent(key)
-        val candidates = if (latin != null && latin !in alternatives) {
-            alternatives + latin
-        } else {
-            alternatives
-        }
+        val candidates = alternatives
         if (candidates.isEmpty()) return null
         // The original touch stream stays on the key after long-press. The popup
         // therefore tracks that same finger in screen coordinates instead of
@@ -2896,16 +3021,23 @@ class LiquidGlassImeService : InputMethodService() {
             margin = dp(KeyboardLayoutPolicy.POPUP_MARGIN_DP),
             gap = dp(KeyboardLayoutPolicy.POPUP_GAP_DP)
         )
-        // Force LTR on the popup: an RTL window would interpret Gravity.LEFT
-        // as the mirrored edge and show the popup beside the wrong keys
-        // (user feedback 2026-12-23: "popup appears somewhere else entirely").
+        // Force LTR on the popup content: an RTL window would otherwise flip
+        // the strip's internal layout (user feedback 2026-12-23).
+        choiceScroll.layoutDirection = View.LAYOUT_DIRECTION_RTL
         choiceScroll.layoutDirection = View.LAYOUT_DIRECTION_LTR
         if (!KeyboardPrefs.isReducedMotionEnabled(this)) {
             // reduced_motion pref gates the popup fade (dead-option wiring).
             choiceScroll.alpha = 0f
             choiceScroll.animate().alpha(1f).setDuration(130).start()
         }
-        popup.showAtLocation(parent, Gravity.TOP or Gravity.LEFT, x, y)
+        // Gravity must mirror with the window direction: Gravity.LEFT inside
+        // an RTL window is read as RIGHT, which shifted the popup onto the
+        // wrong keys ("press right, popup shows left" — user feedback
+        // 2026-12-23). Mirror the x coordinate when the window is RTL.
+        val windowIsRtl = parent.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        val xFinal = if (windowIsRtl) parent.width - x - popupWidth else x
+        val gravity = if (windowIsRtl) Gravity.TOP or Gravity.RIGHT else Gravity.TOP or Gravity.LEFT
+        popup.showAtLocation(parent, gravity, xFinal, y)
         return KeyAlternativesPopup(popup, choiceScroll, optionViews) { selected ->
             commitKeyboardText(selected)
             vibrateKey()
