@@ -3161,8 +3161,11 @@ class LiquidGlassImeService : InputMethodService() {
     }
 
     private fun startInlineVoice() {
-        if (isSensitiveEditor()) {
-            showToolbarMessage("الإملاء الصوتي غير متاح داخل الحقول الحساسة.")
+        // Password-only gate (same rule as launchVoiceInput): search boxes
+        // set IME_FLAG_NO_PERSONALIZED_LEARNING and must keep the mic alive
+        // (user feedback 2026-12-23: "the mic stopped working").
+        if (isPasswordField()) {
+            showToolbarMessage("الإملاء الصوتي غير متاح داخل كلمات المرور.")
             return
         }
         if (!KeyboardPrefs.isVoiceEnabled(this)) {
