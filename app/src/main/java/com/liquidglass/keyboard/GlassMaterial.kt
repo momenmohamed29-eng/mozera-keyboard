@@ -115,8 +115,8 @@ internal object GlassMaterial {
         val radius = dp(context, radiusDp).toFloat()
         val baseAlphas = when {
             pressed -> intArrayOf(0x58, 0x36, 0x1C)
-            emphasis -> intArrayOf(0x34, 0x20, 0x10)
-            else -> intArrayOf(0x28, 0x18, 0x0E)
+            emphasis -> intArrayOf(0x4A, 0x2E, 0x18)
+            else -> intArrayOf(0x3C, 0x26, 0x15)
         }
         val fallbackBase = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,

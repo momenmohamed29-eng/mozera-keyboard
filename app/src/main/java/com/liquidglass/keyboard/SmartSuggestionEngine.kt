@@ -544,6 +544,10 @@ object SmartSuggestionEngine {
             .toList()
 
         val result = mutableListOf<KeyboardSuggestion>()
+        val used = mutableSetOf<String>()
+        fun addWord(s: KeyboardSuggestion): Boolean =
+            used.add(KeyboardTextNormalizer.normalize(s.text)) && result.add(s)
+
         // Gboard leads the strip with the correction when the typed word is a
         // clear typo of exactly one dictionary word (AutocorrectEngine rules).
         if (completions.size < 3 && normalizedLastWord.length >= 3) {
@@ -557,25 +561,34 @@ object SmartSuggestionEngine {
                 .take(600) + dictionaryCandidates
             AutocorrectEngine.correction(lastWord, pool.toList(), isArabic)?.let { fixed ->
                 if (KeyboardTextNormalizer.normalize(fixed) != normalizedLastWord) {
-                    result.add(KeyboardSuggestion(fixed, lastWord.length))
+                    addWord(KeyboardSuggestion(fixed, lastWord.length))
                 }
             }
         }
-        result.addAll(completions)
+
+        // Context first (Gboard's ranking): the word after the PRECEDING
+        // word, when it still matches the typed prefix — typing "هنبـ" in
+        // "هبعت" context yields "هبعت" before generic corpus matches.
+        val beforeLast = trimmed.dropLast(lastWord.length).trimEnd()
+        val prevNorm = KeyboardTextNormalizer.normalize(
+            Regex("""[\p{L}\p{N}._%+'@-]+$""").find(beforeLast)?.value ?: ""
+        )
+        if (prevNorm.isNotEmpty()) {
+            nextWordsFor(isArabic, prevNorm).forEach { next ->
+                val norm = KeyboardTextNormalizer.normalize(next)
+                if (result.size < 3 && norm.startsWith(normalizedLastWord) && norm != normalizedLastWord) {
+                    addWord(KeyboardSuggestion(next, lastWord.length))
+                }
+            }
+        }
+
+        completions.forEach { if (result.size < 3) addWord(it) }
+
         // Short row? Pad with the next word after the PRECEDING word — the
         // same context Gboard uses — so all three chips stay useful.
-        if (result.size < 3) {
-            val beforeLast = trimmed.dropLast(lastWord.length).trimEnd()
-            val prevNorm = KeyboardTextNormalizer.normalize(
-                Regex("""[\p{L}\p{N}._%+'@-]+$""").find(beforeLast)?.value ?: ""
-            )
-            if (prevNorm.isNotEmpty()) {
-                val used = result.map { it.text }.toMutableSet()
-                nextWordsFor(isArabic, prevNorm).forEach { next ->
-                    if (result.size < 3 && used.add(next)) {
-                        result.add(KeyboardSuggestion(next, 0))
-                    }
-                }
+        if (result.size < 3 && prevNorm.isNotEmpty()) {
+            nextWordsFor(isArabic, prevNorm).forEach { next ->
+                if (result.size < 3) addWord(KeyboardSuggestion(next, 0))
             }
         }
         return mergeEmoji(result, lastWord, isArabic)

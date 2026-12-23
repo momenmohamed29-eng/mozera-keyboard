@@ -217,6 +217,9 @@ class LiquidGlassImeService : InputMethodService() {
     private var suggestionStrip: LinearLayout? = null
     private var suggestionContainer: HorizontalScrollView? = null
     private val suggestionViews = mutableListOf<TextView>()
+    /** Clipboard thumbnails decode off the main thread — a panel full of
+     *  screenshots used to jank (and fail silently into blank tiles). */
+    private val imageExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
     private var lastRenderedSuggestions: List<KeyboardSuggestion> = emptyList()
     private var suggestionRequestId = 0
     private var languageIdentifier: LanguageIdentifier? = null
@@ -1204,6 +1207,7 @@ class LiquidGlassImeService : InputMethodService() {
             setPadding(dp(8), dp(8), dp(8), dp(8))
             background = glassPanelDrawable(dp(16), true)
         }
+        HonorGlassBridge.applyBodyMaterial(panel, 16)
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1406,6 +1410,7 @@ class LiquidGlassImeService : InputMethodService() {
             setPadding(dp(9), dp(7), dp(9), dp(9))
             background = glassPanelDrawable(dp(16), true)
         }
+        HonorGlassBridge.applyBodyMaterial(panel, 16)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1481,6 +1486,7 @@ class LiquidGlassImeService : InputMethodService() {
             setPadding(dp(7), dp(4), dp(7), dp(5))
             background = glassPanelDrawable(dp(14), true)
         }
+        HonorGlassBridge.applyBodyMaterial(panel, 16)
 
         val languageRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2058,8 +2064,11 @@ class LiquidGlassImeService : InputMethodService() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(9), dp(7), dp(9), dp(9))
-            background = clipboardPanelDrawable()
+            // Unified glass identity — the wine slab is gone (user: "مش عجبني
+            // شكل الحافظة"): same dark glass card as every other panel.
+            background = glassPanelDrawable(dp(16), false)
         }
+        HonorGlassBridge.applyBodyMaterial(panel, 16)
         fun sectionLabel(label: String) = TextView(this).apply {
             text = label
             setTextColor(getColor(R.color.mozera_accent_soft))
@@ -2156,6 +2165,7 @@ class LiquidGlassImeService : InputMethodService() {
         // screenshots as a real thumbnail row — tap to insert into the field.
         val imageNames = (getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
             .getStringSet("images", emptySet()) ?: emptySet())
+            .filter { java.io.File(java.io.File(filesDir, "clipboard-images"), it).length() > 1024 }
             .sortedDescending().take(8)
         if (imageNames.isNotEmpty()) {
             panel.addView(sectionLabel("الصور"))
@@ -2168,13 +2178,29 @@ class LiquidGlassImeService : InputMethodService() {
                 val file = java.io.File(imageDir, name)
                 if (!file.exists()) return@forEach
                 val thumb = ImageView(this).apply {
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    decodeSampledBitmap(file.absolutePath, dp(64), dp(64))?.let { setImageBitmap(it) }
+                    scaleType = ImageView.ScaleType.CENTER
                     background = GradientDrawable().apply {
                         cornerRadius = dp(10).toFloat()
+                        setColor(Color.argb(0x22, 0xFF, 0xFF, 0xFF))
                         setStroke(dp(1), Color.argb(0x55, 0xFF, 0xFF, 0xFF))
                     }
+                    // Placeholder first — a blank white tile reads as broken.
+                    setImageResource(android.R.drawable.ic_menu_gallery)
+                    imageTintList = android.content.res.ColorStateList.valueOf(
+                        getColor(R.color.mozera_text_secondary)
+                    )
+                    contentDescription = "صورة من الحافظة"
                     setOnClickListener { insertClipboardImage(file) }
+                }
+                imageExecutor.execute {
+                    val bm = decodeSampledBitmap(file.absolutePath, dp(64), dp(64))
+                    thumb.post {
+                        if (bm != null) {
+                            thumb.imageTintList = null
+                            thumb.scaleType = ImageView.ScaleType.CENTER_CROP
+                            thumb.setImageBitmap(bm)
+                        }
+                    }
                 }
                 grid.addView(thumb, LinearLayout.LayoutParams(dp(64), dp(64)).apply {
                     leftMargin = dp(4)
@@ -2308,7 +2334,7 @@ class LiquidGlassImeService : InputMethodService() {
                 }
                 imageFiles.take(5).forEach { value ->
                     val imageFile = File(File(filesDir, "clipboard-images"), value)
-                    if (!imageFile.exists()) return@forEach
+                    if (!imageFile.exists() || imageFile.length() <= 1024) return@forEach
                     val tile = LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
                         gravity = Gravity.CENTER
@@ -2316,8 +2342,15 @@ class LiquidGlassImeService : InputMethodService() {
                         background = glassKeyDrawable(false, false)
                     }
                     val preview = ImageView(this).apply {
-                        scaleType = ImageView.ScaleType.CENTER_CROP
-                        setImageBitmap(loadClipboardThumbnail(imageFile))
+                        scaleType = ImageView.ScaleType.CENTER
+                        background = GradientDrawable().apply {
+                            cornerRadius = dp(8).toFloat()
+                            setColor(Color.argb(0x22, 0xFF, 0xFF, 0xFF))
+                        }
+                        setImageResource(android.R.drawable.ic_menu_gallery)
+                        imageTintList = android.content.res.ColorStateList.valueOf(
+                            getColor(R.color.mozera_text_secondary)
+                        )
                         contentDescription = "صورة محفوظة في الحافظة الذكية"
                         setOnClickListener { insertClipboardImage(value) }
                         setOnLongClickListener {
@@ -2330,6 +2363,16 @@ class LiquidGlassImeService : InputMethodService() {
                             imageFile.delete()
                             setInputView(onCreateInputView())
                             true
+                        }
+                    }
+                    imageExecutor.execute {
+                        val bm = loadClipboardThumbnail(imageFile)
+                        preview.post {
+                            if (bm != null) {
+                                preview.imageTintList = null
+                                preview.scaleType = ImageView.ScaleType.CENTER_CROP
+                                preview.setImageBitmap(bm)
+                            }
                         }
                     }
                     tile.addView(preview, LinearLayout.LayoutParams(dp(64), dp(64)))
@@ -3465,15 +3508,7 @@ class LiquidGlassImeService : InputMethodService() {
     }
 
     private fun makeClipboardActionButton(text: String, onClick: () -> Unit): TextView =
-        makeActionButton(text, onClick).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(brandTint(R.color.mozera_accent, 0x48), brandTint(R.color.mozera_wine, 0x30))
-            ).apply {
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.argb(0x58, 255, 255, 255))
-            }
-        }
+        makeActionButton(text, onClick)
 
     private fun glassPanelDrawable(radiusDp: Int, accent: Boolean): LayerDrawable =
         GlassMaterial.surfaceDrawable(this, radiusDp, accent)
@@ -3487,8 +3522,13 @@ class LiquidGlassImeService : InputMethodService() {
             includeFontPadding = false
             minWidth = 0
             setPadding(dp(8), dp(5), dp(8), dp(5))
-            background = GlassMaterial.surfaceStateDrawable(this@LiquidGlassImeService, 12, true)
+            // One identity everywhere (user: "كل حاجة في التطبيق لازم نفس
+            // الهوية"): buttons are real Honor glass lenses on MagicOS and
+            // the unified glass surface everywhere else — never flat silver.
+            background = if (HonorGlassBridge.isAvailable()) clearGlassKeyDrawable(false)
+                else GlassMaterial.surfaceStateDrawable(this@LiquidGlassImeService, 12, true)
             elevation = dp(1).toFloat()
+            HonorGlassBridge.applyKeyMaterial(this, 12)
             setOnClickListener {
                 vibrateKey()
                 onClick()
@@ -3605,6 +3645,7 @@ class LiquidGlassImeService : InputMethodService() {
             setPadding(dp(10), dp(8), dp(10), dp(8))
             background = glassPanelDrawable(dp(16), true)
         }
+        HonorGlassBridge.applyBodyMaterial(panel, 16)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
