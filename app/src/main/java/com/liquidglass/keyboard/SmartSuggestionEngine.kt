@@ -170,18 +170,37 @@ object SmartSuggestionEngine {
     internal fun offlineWords(isArabic: Boolean): List<String> =
         if (isArabic) arabicWords else englishWords
 
+    // Keys MUST be stored normalized: lookups pass KeyboardTextNormalizer
+    // output, so raw forms like "إن"/"مساء" never matched (bug found
+    // 2026-12-23). Expansion addresses the "suggestions are very poor"
+    // complaint with common Egyptian-Arabic and English bigrams.
     private val arabicNextWords = mapOf(
         "صباح" to listOf("الخير", "النور", "الفل"),
         "مساء" to listOf("الخير", "النور", "الفل"),
         "الحمد" to listOf("لله", "لله دائمًا", "لله على كل حال"),
-        "إن" to listOf("شاء الله", "شاء الله خير", "شاء الله قريب"),
-        "شكرا" to listOf("ليك", "جزيلا", "جدا"),
+        "ان" to listOf("شاء الله", "شاء الله خير", "شاء الله قريب"),
+        "شكرا" to listOf("ليك", "جزيلا", "جدا", "على مجهودك"),
         "ربنا" to listOf("يكرمك", "يخليك", "يوفقك"),
         "عامل" to listOf("إيه؟", "إيه النهارده؟", "إيه؟"),
-        "أخبارك" to listOf("إيه؟", "إيه النهارده؟", "إيه معاك؟"),
+        "اخبارك" to listOf("إيه؟", "إيه النهارده؟", "إيه معاك؟"),
         "ممكن" to listOf("تساعدني؟", "توضحلي؟", "أسألك سؤال؟"),
-        "لو" to listOf("سمحت", "ممكن", "تقدر")
-    )
+        "لو" to listOf("سمحت", "ممكن", "تقدر"),
+        "يا" to listOf("رب", "كل سنة وانت طيب", "مرحبا"),
+        "كل" to listOf("سنة وانت طيب", "حاجة", "واحد"),
+        "انشاء" to listOf("الله", "الله يسهل", "الله يتمم"),
+        "الله" to listOf("يكرمك", "يخليك", "يعافيك"),
+        "عايز" to listOf("أساعدك", "أفهم", "أعرف"),
+        "اعمل" to listOf("إيه", "كده", "ازاي"),
+        "ازاي" to listOf("أقدر", "نعمل", "تحصل"),
+        "ليه" to listOf("كده", "أه", "مش عارف"),
+        "حد" to listOf("يعرف", "يساعدني", "يلا"),
+        "بكرة" to listOf("إن شاء الله", "الصبح", "نبدأ"),
+        "دلوقتي" to listOf("تمام", "عايز", "لسه"),
+        "يلا" to listOf("نبدأ", "بينا", "بيني وبينك"),
+        "تمام" to listOf("إن شاء الله", "يلا", "كويس"),
+        "مرحبا" to listOf("بيك", "بكم", "وسهلا"),
+        "أهلا" to listOf("وسهلا", "بك", "بكم")
+    ).mapKeys { KeyboardTextNormalizer.normalize(it.key) }
     private val englishNextWords = mapOf(
         "good" to listOf("morning", "afternoon", "evening"),
         "thank" to listOf("you", "you so much", "you very much"),
@@ -190,7 +209,20 @@ object SmartSuggestionEngine {
         "i" to listOf("think so", "understand", "will check"),
         "can" to listOf("you help me?", "we talk?", "you explain?"),
         "please" to listOf("let me know", "help me", "check this"),
-        "have" to listOf("a nice day", "a good one", "a great weekend")
+        "have" to listOf("a nice day", "a good one", "a great weekend"),
+        "let" to listOf("me know", "us check", "me see"),
+        "what" to listOf("do you think?", "time is it?", "happened?"),
+        "where" to listOf("are you?", "should we go?", "is it?"),
+        "when" to listOf("can we meet?", "is it due?", "are you coming?"),
+        "why" to listOf("not?", "do you think so?", "is that?"),
+        "do" to listOf("you think so?", "need anything?", "want to talk?"),
+        "are" to listOf("you coming?", "you free?", "we ready?"),
+        "is" to listOf("it ready?", "that ok?", "there anything else?"),
+        "was" to listOf("good", "great", "interesting"),
+        "will" to listOf("check and reply", "be there", "send it soon"),
+        "thanks" to listOf("a lot", "for your help", "so much"),
+        "hello" to listOf("there", "everyone", "friend"),
+        "morning" to listOf("everyone", "friend", "team")
     )
 
     fun suggest(
