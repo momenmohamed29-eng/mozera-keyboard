@@ -21,6 +21,35 @@ Policy: cumulative requirements; an item is closed only after implementation and
 14. [ ] Settings completeness — every visible control works, persists and has a live preview.
 15. [ ] Stability and compatibility — lifecycle leaks, crashes, editor types, accessibility, performance and regression coverage.
 
+## Progress notes
+
+Counters do not advance from notes alone; an item closes only when its
+implementation and verification rules above are satisfied.
+
+### 2026-12-23 — Group 1 (Arabic/English layout correctness): code + unit tests complete; device verification pending
+
+- Extracted `KeyboardLayoutPolicy` (pure JVM, no Android context): number-row
+  orders per requirements §2 (Arabic `0 9 8 7 6 5 4 3 2 1`, Arabic-Indic
+  `٠ ٩ … ١`, English `1..0`), symbols-key label, comma label/output pairing,
+  space label, Enter action glyphs, Backspace/Enter geometry constants.
+- Fixed English-layout label defects: symbols key previously always showed
+  `?١٢٣`, and the comma key always displayed `،` while committing `,` on
+  English — label and output now agree per language.
+- Wired the live IME (`LiquidGlassImeService`) and the settings preview
+  (`MainActivity`) to the same policy, removing preview/live drift (the
+  preview had its own duplicated digit/label logic).
+- Removed the dead duplicate Backspace spacer branch; Backspace gap/weight
+  and Enter width/gap are single-source constants used by both languages.
+- Added `KeyboardLayoutPolicyTest` (15 tests locking requirements §2 orders,
+  label/output agreement, Enter mapping, geometry contracts). Existing
+  `KeyboardLanguagesTest` still locks the agreed Arabic physical L→R rows.
+- Local verification: `testDebugUnitTest` green (all suites,0 failures);
+  `lintDebug`/`assembleDebug` re-run after a metaspace adjustment; CI on
+  push is the authoritative build record.
+- Device checks still required before closing group1: on-screen row order
+  and mirroring, Backspace side/spacing, Enter action in real editors
+  (search/send), toolbar RTL microphone placement, symbols/comma labels.
+
 ## Verification rules
 
 - Unit tests and Android build must pass after code changes.

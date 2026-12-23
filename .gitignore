@@ -1,0 +1,11 @@
+# Gradle / Android build artifacts — never commit generated output.
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/

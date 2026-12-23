@@ -333,17 +333,12 @@ class LiquidGlassImeService : InputMethodService() {
                 }
             }
             // Arabic is read right-to-left, so reverse the physical row to keep 1..0
-            // in the same visual reading order as Gboard.
-            val westernDigits = if (currentLanguage.isArabic) {
-                listOf("0", "9", "8", "7", "6", "5", "4", "3", "2", "1")
-            } else listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
-            val arabicDigits = if (currentLanguage.isArabic) {
-                listOf("٠", "٩", "٨", "٧", "٦", "٥", "٤", "٣", "٢", "١")
-            } else listOf("١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩", "٠")
-            val digits = if (
-                currentLanguage.isArabic &&
-                KeyboardPrefs.isArabicDigits(this, false)
-            ) arabicDigits else westernDigits
+            // in the same visual reading order as Gboard. Requirements §2 orders
+            // live in KeyboardLayoutPolicy so tests can lock them without a device.
+            val digits = KeyboardLayoutPolicy.numberRowDigits(
+                isArabic = currentLanguage.isArabic,
+                useArabicIndic = KeyboardPrefs.isArabicDigits(this, false)
+            )
             digits.forEach { digit ->
                 numberRow.addView(makeKeyButton(digit) {
                     commitKeyboardText(digit)
@@ -381,7 +376,7 @@ class LiquidGlassImeService : InputMethodService() {
                         isShiftActive = true
                     }
                     setInputView(onCreateInputView())
-                }, weightedKey(1.35f))
+                }, weightedKey(KeyboardLayoutPolicy.SHIFT_WEIGHT))
             }
 
             val visualKeys = KeyboardLanguages.visualKeysForDisplay(currentLanguage, rowIndex, row)
@@ -403,12 +398,9 @@ class LiquidGlassImeService : InputMethodService() {
             }
 
             if (rowIndex == 2) {
-                if (currentLanguage.isArabic || isSymbolsLayout) {
-                    rowLayout.addView(spacer(dp(5)))
-                } else {
-                    // The trailing spacer is deliberately narrow and consistent.
-                    rowLayout.addView(spacer(dp(5)))
-                }
+                // One fixed gap between the last letter and Backspace on both
+                // Arabic and English — the physical side never changes.
+                rowLayout.addView(spacer(dp(KeyboardLayoutPolicy.BACKSPACE_GAP_DP)))
                 val deleteKey = makeUtilityKey("⌫") {
                     deleteKeyboardText()
                 }
@@ -426,7 +418,7 @@ class LiquidGlassImeService : InputMethodService() {
                     }
                     false
                 }
-                rowLayout.addView(deleteKey, weightedKey(1.35f))
+                rowLayout.addView(deleteKey, weightedKey(KeyboardLayoutPolicy.BACKSPACE_WEIGHT))
             }
 
             keysContainer.addView(rowLayout)
@@ -443,7 +435,7 @@ class LiquidGlassImeService : InputMethodService() {
             ).apply { topMargin = dp(4) }
         }
 
-        val fallbackSpaceLabel = if (currentLanguage.isArabic) "مسافة" else "Space"
+        val fallbackSpaceLabel = KeyboardLayoutPolicy.spaceKeyLabel(currentLanguage.isArabic)
         val spacebarContent = if (KeyboardPrefs.getSpacebarContent(this) == "hidden") "‹     ›" else "‹   $fallbackSpaceLabel   ›"
         val spaceBtn = makeKeyButton(spacebarContent) {
             commitKeyboardText(" ")
@@ -533,13 +525,10 @@ class LiquidGlassImeService : InputMethodService() {
                 else -> true
             }
         }
-        val enterLabel = when (currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION)) {
-            EditorInfo.IME_ACTION_SEARCH -> "⌕"
-            EditorInfo.IME_ACTION_SEND -> "➤"
-            EditorInfo.IME_ACTION_GO -> "↗"
-            EditorInfo.IME_ACTION_NEXT -> "↓"
-            else -> "↵"
-        }
+        val enterLabel = KeyboardLayoutPolicy.enterKeyLabel(
+            currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION)
+                ?: EditorInfo.IME_ACTION_UNSPECIFIED
+        )
         val enterBtn = makeActionButton(enterLabel) {
             val ic = currentInputConnection ?: return@makeActionButton
             val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: 0
@@ -563,7 +552,7 @@ class LiquidGlassImeService : InputMethodService() {
         }
         bottomRow.layoutDirection = View.LAYOUT_DIRECTION_LTR
         val symbolsLabel = when {
-            !isSymbolsLayout -> "?١٢٣"
+            !isSymbolsLayout -> KeyboardLayoutPolicy.symbolsKeyLabel(currentLanguage.isArabic)
             isSymbolsSecondPage -> "ABC"
             else -> "=\\<"
         }
@@ -587,8 +576,8 @@ class LiquidGlassImeService : InputMethodService() {
             if (KeyboardPrefs.getLanguageButtonAction(this) == "picker") showLanguagePicker()
             else switchPrimaryLanguage()
         }
-        val commaButton = makeKeyButton("،") {
-            commitKeyboardText(if (currentLanguage.isArabic) "،" else ",")
+        val commaButton = makeKeyButton(KeyboardLayoutPolicy.commaKeyLabel(currentLanguage.isArabic)) {
+            commitKeyboardText(KeyboardLayoutPolicy.commaKeyOutput(currentLanguage.isArabic))
         }.apply { contentDescription = "فاصلة"; textSize = 18f }
         val periodButton = makeKeyButton(".") {
             commitKeyboardText(".")
@@ -601,8 +590,8 @@ class LiquidGlassImeService : InputMethodService() {
         bottomRow.addView(periodButton, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.MATCH_PARENT))
         bottomRow.addView(
             enterBtn,
-            LinearLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.MATCH_PARENT).apply {
-                marginStart = dp(5)
+            LinearLayout.LayoutParams(dp(KeyboardLayoutPolicy.ENTER_WIDTH_DP), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                marginStart = dp(KeyboardLayoutPolicy.ENTER_GAP_DP)
             }
         )
         if (!isEmojiPanelVisible) root.addView(bottomRow)

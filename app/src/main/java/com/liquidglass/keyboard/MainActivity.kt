@@ -673,13 +673,11 @@ class MainActivity : AppCompatActivity() {
                 android.content.res.ColorStateList.valueOf(toolbarTint)
         }
         if (KeyboardPrefs.isShowNumRow(this)) {
-            val westernDigits = if (language.isArabic) {
-                listOf("0", "9", "8", "7", "6", "5", "4", "3", "2", "1")
-            } else {
-                listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
-            }
-            val arabicDigits = listOf("٠", "٩", "٨", "٧", "٦", "٥", "٤", "٣", "٢", "١")
-            val digits = if (language.isArabic && KeyboardPrefs.isArabicDigits(this)) arabicDigits else westernDigits
+            // Same policy as the live IME — preview and keyboard cannot drift.
+            val digits = KeyboardLayoutPolicy.numberRowDigits(
+                isArabic = language.isArabic,
+                useArabicIndic = KeyboardPrefs.isArabicDigits(this, false)
+            )
             addPreviewKeyRow(rowsHost, digits, keyHeight, tint)
         }
         language.rows.forEachIndexed { index, row ->
@@ -691,16 +689,16 @@ class MainActivity : AppCompatActivity() {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
         }
         val bottomKeys = listOf(
-            Triple("?١٢٣", 1.35f, "symbols"),
+            Triple(KeyboardLayoutPolicy.symbolsKeyLabel(language.isArabic), 1.35f, "symbols"),
             Triple("☻", 1f, "emoji"),
             Triple("🌐", 1f, "language"),
             Triple(
                 if (KeyboardPrefs.getSpacebarContent(this) == "hidden") "‹   ›"
-                else if (language.isArabic) "‹  مسافة  ›" else "‹  Space  ›",
+                else "‹  ${KeyboardLayoutPolicy.spaceKeyLabel(language.isArabic)}  ›",
                 3.2f,
                 "space"
             ),
-            Triple(if (language.isArabic) "،" else ",", 0.85f, "comma"),
+            Triple(KeyboardLayoutPolicy.commaKeyLabel(language.isArabic), 0.85f, "comma"),
             Triple(".", 0.85f, "period"),
             Triple("↵", 1.2f, "enter")
         )
@@ -722,7 +720,7 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener {
                     when (action) {
                         "space" -> appendPreviewInput(" ")
-                        "comma" -> appendPreviewInput(if (language.isArabic) "،" else ",")
+                        "comma" -> appendPreviewInput(KeyboardLayoutPolicy.commaKeyOutput(language.isArabic))
                         "period" -> appendPreviewInput(".")
                         "enter" -> appendPreviewInput("\n")
                         "emoji" -> appendPreviewInput("🙂")
