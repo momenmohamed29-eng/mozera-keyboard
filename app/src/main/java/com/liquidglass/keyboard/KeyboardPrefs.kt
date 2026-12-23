@@ -290,6 +290,15 @@ object KeyboardPrefs {
     }
 
     private const val KEY_ONE_HAND_MODE = "one_hand_mode"
+    private const val KEY_SPLIT_MODE = "split_mode"
+
+    /** Split keyboard halves with a center gap — repair group4. */
+    fun isSplitMode(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SPLIT_MODE, false)
+
+    fun setSplitMode(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SPLIT_MODE, enabled).apply()
+    }
 
     /** One-handed dock: "off" | "right" | "left" — repair group4. */
     fun getOneHandMode(context: Context): String =

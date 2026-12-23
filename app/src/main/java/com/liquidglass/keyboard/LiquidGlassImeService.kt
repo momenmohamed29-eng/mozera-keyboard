@@ -356,6 +356,7 @@ class LiquidGlassImeService : InputMethodService() {
                     commitKeyboardText(digit)
                 }, weightedKey(1f))
             }
+            applySplitGap(numberRow)
             keysContainer.addView(numberRow)
         }
 
@@ -433,6 +434,7 @@ class LiquidGlassImeService : InputMethodService() {
                 rowLayout.addView(deleteKey, weightedKey(KeyboardLayoutPolicy.BACKSPACE_WEIGHT))
             }
 
+            applySplitGap(rowLayout)
             keysContainer.addView(rowLayout)
         }
 
@@ -1151,6 +1153,17 @@ class LiquidGlassImeService : InputMethodService() {
             ).apply { rightMargin = dp(4) }
         )
         val hapticOn = KeyboardPrefs.isHapticEnabled(this)
+        val splitOn = KeyboardPrefs.isSplitMode(this)
+        chipRow.addView(
+            chip(if (splitOn) "تقسيم: تشغيل" else "تقسيم: إيقاف") {
+                KeyboardPrefs.setSplitMode(this, !splitOn)
+                setInputView(onCreateInputView())
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(4) }
+        )
         chipRow.addView(
             chip(if (hapticOn) "اهتزاز: تشغيل" else "اهتزاز: إيقاف") {
                 KeyboardPrefs.setHapticEnabled(this, !hapticOn)
@@ -2438,6 +2451,17 @@ class LiquidGlassImeService : InputMethodService() {
 
     // TextView avoids Android Button's per-label minimum widths and built-in insets.
     // Every letter key now uses the same fixed height, weight, and drawable bounds.
+    /** Inserts the split-mode center gap into a finished row (group4). */
+    private fun applySplitGap(row: LinearLayout) {
+        if (!KeyboardPrefs.isSplitMode(this)) return
+        if (row.childCount < 4) return
+        row.addView(
+            View(this),
+            row.childCount / 2,
+            LinearLayout.LayoutParams(dp(28), 1)
+        )
+    }
+
     private fun makeKeyButton(text: String, onClick: () -> Unit): TextView =
         makeGlassKey(text, false, onClick)
 
