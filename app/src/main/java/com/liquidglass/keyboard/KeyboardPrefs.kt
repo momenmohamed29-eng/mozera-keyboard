@@ -289,6 +289,16 @@ object KeyboardPrefs {
         prefs(context).edit().putBoolean(KEY_HAPTIC, enabled).apply()
     }
 
+    private const val KEY_ONE_HAND_MODE = "one_hand_mode"
+
+    /** One-handed dock: "off" | "right" | "left" — repair group4. */
+    fun getOneHandMode(context: Context): String =
+        prefs(context).getString(KEY_ONE_HAND_MODE, OneHandModePolicy.OFF) ?: OneHandModePolicy.OFF
+
+    fun setOneHandMode(context: Context, mode: String) {
+        prefs(context).edit().putString(KEY_ONE_HAND_MODE, mode).apply()
+    }
+
     /** Floating (draggable) keyboard window — repair group3. */
     fun isFloatingMode(context: Context): Boolean =
         prefs(context).getBoolean(KEY_FLOATING_MODE, false)

@@ -44,6 +44,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.HorizontalScrollView
 import android.widget.GridLayout
+import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.core.content.FileProvider
 import java.io.File
@@ -614,7 +615,44 @@ class LiquidGlassImeService : InputMethodService() {
         }
         updateSmartSuggestions()
 
-        return root
+        // One-handed dock (repair group 4): shrink the keyboard to a screen
+        // side with a chevron to restore full width — Gboard-style.
+        val oneHandMode = KeyboardPrefs.getOneHandMode(this)
+        if (oneHandMode == OneHandModePolicy.OFF || KeyboardPrefs.isFloatingMode(this)) {
+            return root
+        }
+        val wrapper = FrameLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val dockedWidth =
+            (resources.displayMetrics.widthPixels * OneHandModePolicy.widthFraction(oneHandMode)).toInt()
+        val contentParams = FrameLayout.LayoutParams(dockedWidth, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = if (oneHandMode == OneHandModePolicy.RIGHT) Gravity.END else Gravity.START
+        }
+        wrapper.addView(root, contentParams)
+        val restore = makeActionButton(
+            if (oneHandMode == OneHandModePolicy.RIGHT) "›" else "‹"
+        ) {
+            KeyboardPrefs.setOneHandMode(this, OneHandModePolicy.OFF)
+            setInputView(onCreateInputView())
+        }.apply {
+            textSize = 20f
+            contentDescription = "إلغاء وضع اليد الواحدة"
+        }
+        wrapper.addView(
+            restore,
+            FrameLayout.LayoutParams(dp(30), dp(72)).apply {
+                gravity = if (oneHandMode == OneHandModePolicy.RIGHT) {
+                    Gravity.START or Gravity.CENTER_VERTICAL
+                } else {
+                    Gravity.END or Gravity.CENTER_VERTICAL
+                }
+            }
+        )
+        return wrapper
     }
 
     /**
@@ -1082,6 +1120,87 @@ class LiquidGlassImeService : InputMethodService() {
             setInputView(onCreateInputView())
         }, LinearLayout.LayoutParams(dp(40), dp(38)))
         panel.addView(titleRow)
+
+        // Gboard-style toggle chips: functional one-tap controls with state
+        // (user feedback 2026-12-23: quick settings like Gboard).
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        fun chip(label: String, onClick: () -> Unit): TextView = makeActionButton(label, onClick).apply {
+            textSize = 11f
+            maxLines = 1
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = glassKeyDrawable(true, false)
+            contentDescription = label
+        }
+        val oneHandMode = KeyboardPrefs.getOneHandMode(this)
+        chipRow.addView(
+            chip("✋ يد واحدة: ${OneHandModePolicy.stateLabel(oneHandMode)}") {
+                KeyboardPrefs.setOneHandMode(
+                    this,
+                    OneHandModePolicy.cycle(oneHandMode)
+                )
+                setInputView(onCreateInputView())
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(4) }
+        )
+        val hapticOn = KeyboardPrefs.isHapticEnabled(this)
+        chipRow.addView(
+            chip(if (hapticOn) "اهتزاز: تشغيل" else "اهتزاز: إيقاف") {
+                KeyboardPrefs.setHapticEnabled(this, !hapticOn)
+                isQuickSettingsVisible = false
+                setInputView(onCreateInputView())
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(4) }
+        )
+        chipRow.addView(
+            chip(if (isTranslationPanelVisible) "文 ترجمة: تشغيل" else "文 ترجمة") {
+                runToolbarAction("translate")
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(4) }
+        )
+        chipRow.addView(
+            chip(if (isClipboardPanelVisible) "▣ حافظة: تشغيل" else "▣ حافظة") {
+                runToolbarAction("clipboard")
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(4) }
+        )
+        chipRow.addView(
+            chip("🎤 صوت") {
+                isQuickSettingsVisible = false
+                setInputView(onCreateInputView())
+                launchVoiceInput()
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(4) }
+        )
+        chipRow.addView(
+            chip("⚙ إعدادات") {
+                runToolbarAction("settings")
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        panel.addView(chipRow)
 
         val actionScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
