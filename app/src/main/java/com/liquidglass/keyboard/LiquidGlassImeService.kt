@@ -2297,11 +2297,15 @@ class LiquidGlassImeService : InputMethodService() {
                             alternativePopup?.finish(commitSelection = true)
                             alternativePopup = null
                         } else {
-                            val moved = kotlin.math.abs(event.rawX - downRawX) > touchSlop ||
-                                kotlin.math.abs(event.rawY - downRawY) > touchSlop
-                            if (!moved && event.x >= 0f && event.x < view.width &&
-                                event.y >= 0f && event.y < view.height
-                            ) {
+                            // Fast taps often slide a few pixels. Gboard still
+                            // registers the key when the finger lifts over it,
+                            // so drop the slop requirement and accept any
+                            // release inside the key's bounds (with a small
+                            // padding for imprecise rapid typing).
+                            val pad = view.height / 4
+                            val inBounds = event.x >= -pad && event.x <= view.width + pad &&
+                                event.y >= -pad && event.y <= view.height + pad
+                            if (inBounds) {
                                 view.performClick()
                             }
                         }
@@ -2402,7 +2406,14 @@ class LiquidGlassImeService : InputMethodService() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(dp(5), dp(5), dp(5), dp(5))
-            background = glassPanelDrawable(dp(14), true)
+            // Readable long-press popup: user feedback (2026-12-23) said the
+            // previous glass panel was too transparent to read. A near-solid
+            // dark chip matches Gboard's popup contrast.
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.argb(0xF2, 0x14, 0x14, 0x18))
+                setStroke(dp(1), Color.argb(0x66, 0xFF, 0xFF, 0xFF))
+            }
         }
         val optionViews = alternatives.map { alternative ->
             TextView(this).apply {
@@ -2412,7 +2423,13 @@ class LiquidGlassImeService : InputMethodService() {
                 gravity = Gravity.CENTER
                 includeFontPadding = false
                 isClickable = false
-                background = GlassMaterial.surfaceStateDrawable(this@LiquidGlassImeService, 12, true)
+                // Semi-opaque cell so the glyph stays readable on the dark
+                // popup chip (previous glass cell was see-through).
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(Color.argb(0x40, 0xFF, 0xFF, 0xFF))
+                    setStroke(dp(1), Color.argb(0x33, 0xFF, 0xFF, 0xFF))
+                }
                 choices.addView(this, LinearLayout.LayoutParams(dp(42), dp(KeyboardLayoutPolicy.POPUP_OPTION_HEIGHT_DP)).apply {
                     leftMargin = dp(2)
                     rightMargin = dp(2)

@@ -14,16 +14,17 @@ data class KeyboardLanguage(
 )
 
 object KeyboardLanguages {
-    // Standard Arabic (101) / Gboard-compatible phone layout. The previous
-    // revision stored every row mirrored (ج…ض); users read it as a broken
-    // arrangement. Rows now follow the reference order confirmed against the
-    // Arabic101 diagram and a Gboard Arabic screenshot (2026-12-23 feedback).
-    // Entries are stored in the physical left-to-right child order because
-    // the IME row is LTR. Do not reverse them again during rendering.
+    // Standard Arabic phone / Gboard layout. Rows1-2 follow the Arabic101
+    // letter rows; row3 follows the on-screen (Gboard) order where dhāl
+    // (ذ) sits leftmost and dāl (د) rightmost — confirmed against the
+    // Arabic101 references, a Gboard screenshot and user feedback
+    // (2026-12-23: "row3 must match Gboard"). Entries are stored in the
+    // physical left-to-right child order because the IME row is LTR.
+    // Do not reverse them again during rendering.
     private val arabicRows = listOf(
         listOf("ض", "ص", "ث", "ق", "ف", "غ", "ع", "ه", "خ", "ح", "ج"),
         listOf("ش", "س", "ي", "ب", "ل", "ا", "ت", "ن", "م", "ك", "ط"),
-        listOf("د", "ظ", "ز", "و", "ة", "ؤ", "ر", "ى", "ء", "ذ")
+        listOf("ذ", "ء", "ؤ", "ر", "ى", "ة", "و", "ز", "ظ", "د")
     )
     private val qwerty = listOf(
         listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),

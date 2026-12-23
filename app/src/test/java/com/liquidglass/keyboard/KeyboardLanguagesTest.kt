@@ -28,10 +28,12 @@ class KeyboardLanguagesTest {
     }
 
     @Test
-    fun arabicThirdRowMatchesStandardArabic101Order() {
+    fun arabicThirdRowMatchesGboardOnScreenOrder() {
+        // Gboard on-screen bottom row: ذ leftmost … د rightmost (user
+        // confirmed against their Gboard screenshot on 2026-12-23).
         val arabic = KeyboardLanguages.find("ar-EG")
         assertEquals(
-            listOf("د", "ظ", "ز", "و", "ة", "ؤ", "ر", "ى", "ء", "ذ"),
+            listOf("ذ", "ء", "ؤ", "ر", "ى", "ة", "و", "ز", "ظ", "د"),
             KeyboardLanguages.visualKeysForDisplay(arabic, 2, arabic.rows[2])
         )
     }
