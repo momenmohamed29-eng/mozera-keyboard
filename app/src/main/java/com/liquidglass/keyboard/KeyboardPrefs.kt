@@ -224,7 +224,10 @@ object KeyboardPrefs {
     }
 
     fun isSmartClipboardEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_SMART_CLIPBOARD, false)
+        // Default ON like Gboard so copied text and screenshots appear in the
+        // keyboard immediately (user feedback 2026-12-23). Settings can turn
+        // it off.
+        prefs(context).getBoolean(KEY_SMART_CLIPBOARD, true)
 
     fun setSmartClipboardEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_SMART_CLIPBOARD, enabled).apply()

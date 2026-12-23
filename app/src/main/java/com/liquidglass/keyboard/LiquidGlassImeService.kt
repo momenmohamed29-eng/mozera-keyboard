@@ -594,10 +594,13 @@ class LiquidGlassImeService : InputMethodService() {
             commitKeyboardText(".")
         }.apply { contentDescription = "نقطة"; textSize = 18f }
         bottomRow.addView(symbolsButton, LinearLayout.LayoutParams(dp(54), ViewGroup.LayoutParams.MATCH_PARENT))
-        bottomRow.addView(emojiBtn, LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.MATCH_PARENT))
         bottomRow.addView(languageButton, LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.MATCH_PARENT))
         bottomRow.addView(spaceBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 3.2f))
         bottomRow.addView(commaButton, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.MATCH_PARENT))
+        // Gboard-style right cluster: comma stays a plain comma, the emoji key
+        // sits between comma and period, period stays right before enter
+        // (user feedback 2026-12-23).
+        bottomRow.addView(emojiBtn, LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.MATCH_PARENT))
         bottomRow.addView(periodButton, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.MATCH_PARENT))
         bottomRow.addView(
             enterBtn,
@@ -802,13 +805,30 @@ class LiquidGlassImeService : InputMethodService() {
             return
         }
 
-        val isArabic = currentLanguage.isArabic
         val prefix = SmartSuggestionEngine.lastWordPrefix(before)
+        // Follow the language of the word being typed, not just the keyboard
+        // mode: English words in the Arabic layout get English suggestions and
+        // vice versa (user feedback 2026-12-23: "English/Arabic gets mixed
+        // up"). Mixed script falls back to the active layout.
+        val wordHasArabic = prefix.any { it in '؀'..'ۿ' }
+        val wordHasLatin = prefix.any { it in 'a'..'z' || it in 'A'..'Z' }
+        val isArabic = when {
+            wordHasArabic && !wordHasLatin -> true
+            wordHasLatin && !wordHasArabic -> false
+            else -> currentLanguage.isArabic
+        }
         val personalCandidates = if (prefix.isNotEmpty()) {
             PersonalLexiconStore.completions(this, prefix)
         } else emptyList()
         val immediate = SmartSuggestionEngine.suggest(before, isArabic, personalCandidates)
-        renderSuggestions(immediate)
+        if (immediate.isNotEmpty()) {
+            renderSuggestions(immediate)
+        } else {
+            // Gboard shows the latest clipboard snippet as a fallback chip when
+            // nothing else matches (user feedback 2026-12-23: "copied content
+            // doesn't show up in the keyboard").
+            renderSuggestions(clipboardFallbackSuggestion(before))
+        }
 
         // Dictionary indexing remains off the IME main thread. Personal
         // completions are prepended so frequently used user terms rank first.
@@ -823,6 +843,16 @@ class LiquidGlassImeService : InputMethodService() {
                 renderSuggestions(SmartSuggestionEngine.suggest(before, isArabic, merged))
             }
         }
+    }
+
+    private fun clipboardFallbackSuggestion(before: String): List<KeyboardSuggestion> {
+        if (!KeyboardPrefs.isSmartClipboardEnabled(this)) return emptyList()
+        val prefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
+        val latest = ClipboardHistoryCodec.decode(prefs.getString("text_history_v2", null).orEmpty())
+            .firstOrNull { it.isNotBlank() && !before.trimEnd().endsWith(it.take(20)) }
+            ?: return emptyList()
+        // replaceLength 0: the chip inserts the snippet without deleting text.
+        return listOf(KeyboardSuggestion(latest, 0))
     }
 
     private fun renderSuggestions(suggestions: List<KeyboardSuggestion>) {
@@ -2403,6 +2433,10 @@ class LiquidGlassImeService : InputMethodService() {
 
     private fun showKeyAlternatives(anchor: View, key: String): KeyAlternativesPopup? {
         val alternatives = when (key.lowercase()) {
+            // Comma and period are plain keys — no long-press popup
+            // (user feedback 2026-12-23: "the comma key should be only a
+            // comma key").
+            ",", "." -> return null
             "ا" -> listOf("أ", "إ", "آ", "ٱ", "ء")
             "و" -> listOf("ؤ")
             // Gboard pre-selects the first entry as the default: for yā that
