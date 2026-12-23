@@ -143,4 +143,66 @@ class KeyboardLayoutPolicyTest {
         assertTrue(KeyboardLayoutPolicy.ENTER_WIDTH_DP >= 48)
         assertTrue(KeyboardLayoutPolicy.ENTER_GAP_DP >= 4)
     }
+
+    // --- Long-press alternatives popup placement (repair group 2) ---
+
+    @Test
+    fun popupCentersAboveAnchorWhenThereIsRoom() {
+        val (x, y) = KeyboardLayoutPolicy.popupPosition(
+            anchorLeft = 100, anchorTop = 300, anchorWidth = 40, anchorHeight = 48,
+            popupWidth = 200, popupHeight = 58,
+            parentWidth = 1080, parentHeight = 1900
+        )
+        // Centered on the anchor:100 + (40-200)/2 =20; above:300-8-58 =234.
+        assertEquals(20, x)
+        assertEquals(234, y)
+    }
+
+    @Test
+    fun popupClampsHorizontallyInsideParent() {
+        val rightEdge = KeyboardLayoutPolicy.popupPosition(
+            anchorLeft = 1000, anchorTop = 300, anchorWidth = 40, anchorHeight = 48,
+            popupWidth = 200, popupHeight = 58,
+            parentWidth = 1080, parentHeight = 1900
+        )
+        //1000 +20 -100 =920 exceeds parentWidth-popup-margin =876.
+        assertEquals(876, rightEdge.first)
+
+        val leftEdge = KeyboardLayoutPolicy.popupPosition(
+            anchorLeft = 0, anchorTop = 300, anchorWidth = 40, anchorHeight = 48,
+            popupWidth = 200, popupHeight = 58,
+            parentWidth = 1080, parentHeight = 1900
+        )
+        assertEquals(4, leftEdge.first)
+    }
+
+    @Test
+    fun popupNeverRendersAboveTopMargin() {
+        val (_, y) = KeyboardLayoutPolicy.popupPosition(
+            anchorLeft = 100, anchorTop = 30, anchorWidth = 40, anchorHeight = 48,
+            popupWidth = 200, popupHeight = 58,
+            parentWidth = 1080, parentHeight = 1900
+        )
+        //30-8-58 is negative — must floor at the margin instead of going off-screen.
+        assertEquals(KeyboardLayoutPolicy.POPUP_MARGIN_DP, y)
+    }
+
+    @Test
+    fun popupNeverRendersBelowParentBounds() {
+        val (_, y) = KeyboardLayoutPolicy.popupPosition(
+            anchorLeft = 100, anchorTop = 500, anchorWidth = 40, anchorHeight = 48,
+            popupWidth = 200, popupHeight = 58,
+            parentWidth = 1080, parentHeight = 100
+        )
+        // A tiny parent forces the popup up: y ≤ parentHeight-popup-margin.
+        assertTrue(y <= 100 - 58 - KeyboardLayoutPolicy.POPUP_MARGIN_DP)
+    }
+
+    @Test
+    fun popupGeometryMeetsAccessibilityTargets() {
+        // One alternative cell must reach the48dp touch-target minimum.
+        assertEquals(48, KeyboardLayoutPolicy.POPUP_OPTION_HEIGHT_DP)
+        assertTrue(KeyboardLayoutPolicy.POPUP_MARGIN_DP >= 4)
+        assertTrue(KeyboardLayoutPolicy.POPUP_GAP_DP in 4..16)
+    }
 }

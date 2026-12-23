@@ -50,6 +50,31 @@ implementation and verification rules above are satisfied.
   and mirroring, Backspace side/spacing, Enter action in real editors
   (search/send), toolbar RTL microphone placement, symbols/comma labels.
 
+### 2026-12-23 — Group 2 (long-press alternatives): code + unit tests complete; device verification pending
+
+- Audited the full long-press pipeline in `makeGlassKey` /
+  `showKeyAlternatives` / `KeyAlternativesPopup`: configurable trigger delay
+  (`LongPressDurationPolicy` + system default), touch-slop cancellation
+  before trigger, same-finger tracking after trigger (popup is
+  non-touchable so the original stream keeps driving it), final-position
+  commit on ACTION_UP, clean dismissal on ACTION_CANCEL/second pointer, and
+  layout-race handling (`waitForPopupLayout` + pending release).
+- Extracted popup placement into `KeyboardLayoutPolicy.popupPosition`
+  (window coordinates paired with `PopupWindow.showAtLocation`): horizontal
+  centering with in-bounds clamping, above-key placement floored at the
+  screen margin, never below parent bounds. Service now calls the policy
+  with dp-converted margin/gap — behavior preserved, math now testable.
+- Raised alternative cell height to48dp (`POPUP_OPTION_HEIGHT_DP`) for the
+  accessibility touch-target minimum; popup viewport (58dp) still fits.
+- Added5 popup-placement tests (centering, left/right clamp, top floor,
+  parent-bounds ceiling, accessibility targets) — `KeyboardLayoutPolicyTest`
+  now20 tests, all green locally.
+- CI: runs #1 (copied HEAD) and #2 (group1 commit `ffaac6b`) both green on
+  the new repository.
+- Device checks still required before closing group2: popup visual
+  anchoring on real screens/densities, finger-tracking feel, scroll
+  edge-behavior, readability at large font scale, vibration feedback.
+
 ## Verification rules
 
 - Unit tests and Android build must pass after code changes.

@@ -2408,7 +2408,7 @@ class LiquidGlassImeService : InputMethodService() {
                 includeFontPadding = false
                 isClickable = false
                 background = GlassMaterial.surfaceStateDrawable(this@LiquidGlassImeService, 12, true)
-                choices.addView(this, LinearLayout.LayoutParams(dp(42), dp(46)).apply {
+                choices.addView(this, LinearLayout.LayoutParams(dp(42), dp(KeyboardLayoutPolicy.POPUP_OPTION_HEIGHT_DP)).apply {
                     leftMargin = dp(2)
                     rightMargin = dp(2)
                 })
@@ -2434,9 +2434,20 @@ class LiquidGlassImeService : InputMethodService() {
         }
         val location = IntArray(2)
         anchor.getLocationInWindow(location)
-        val maxX = (parent.width - popupWidth - dp(4)).coerceAtLeast(dp(4))
-        val x = (location[0] + (anchor.width - popupWidth) / 2).coerceIn(dp(4), maxX)
-        val y = (location[1] - popupHeight - dp(8)).coerceAtLeast(dp(4))
+        // Placement math lives in KeyboardLayoutPolicy (repair group 2) so the
+        // anchored/in-bounds contract is unit-tested without a device.
+        val (x, y) = KeyboardLayoutPolicy.popupPosition(
+            anchorLeft = location[0],
+            anchorTop = location[1],
+            anchorWidth = anchor.width,
+            anchorHeight = anchor.height,
+            popupWidth = popupWidth,
+            popupHeight = popupHeight,
+            parentWidth = parent.width,
+            parentHeight = parent.height,
+            margin = dp(KeyboardLayoutPolicy.POPUP_MARGIN_DP),
+            gap = dp(KeyboardLayoutPolicy.POPUP_GAP_DP)
+        )
         popup.showAtLocation(parent, Gravity.TOP or Gravity.LEFT, x, y)
         return KeyAlternativesPopup(popup, choiceScroll, optionViews) { selected ->
             commitKeyboardText(selected)
