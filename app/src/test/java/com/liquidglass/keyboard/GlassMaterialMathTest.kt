@@ -13,7 +13,10 @@ class GlassMaterialMathTest {
 
     @Test
     fun fullTransparencyReducesSurfaceAlpha() {
-        assertEquals(140, GlassMaterialMath.adjustedAlpha(255, 100))
+        // New curve (2026-12-23): multiplier = 1 - 0.85 * t, so full
+        // transparency keeps15% of the base alpha — a range wide enough for
+        // the settings slider to be visibly effective.
+        assertEquals(38, GlassMaterialMath.adjustedAlpha(255, 100))
     }
 
     @Test
