@@ -5,29 +5,33 @@ import org.junit.Test
 
 class KeyboardLanguagesTest {
 
+    // The three Arabic rows follow the standard Arabic101 / Gboard order
+    // (reference diagram + Gboard screenshot verified2026-12-23 after user
+    // feedback that the previous mirrored arrangement was wrong).
+
     @Test
-    fun arabicFirstRowMatchesAgreedPhysicalLeftToRightOrder() {
+    fun arabicFirstRowMatchesStandardArabic101Order() {
         val arabic = KeyboardLanguages.find("ar-EG")
         assertEquals(
-            listOf("ج", "ح", "خ", "ه", "ع", "غ", "ف", "ق", "ث", "ص", "ض"),
+            listOf("ض", "ص", "ث", "ق", "ف", "غ", "ع", "ه", "خ", "ح", "ج"),
             KeyboardLanguages.visualKeysForDisplay(arabic, 0, arabic.rows[0])
         )
     }
 
     @Test
-    fun arabicSecondRowMatchesAgreedPhysicalLeftToRightOrder() {
+    fun arabicSecondRowMatchesStandardArabic101Order() {
         val arabic = KeyboardLanguages.find("ar-EG")
         assertEquals(
-            listOf("ط", "ك", "م", "ن", "ت", "ا", "ل", "ب", "ي", "س", "ش"),
+            listOf("ش", "س", "ي", "ب", "ل", "ا", "ت", "ن", "م", "ك", "ط"),
             KeyboardLanguages.visualKeysForDisplay(arabic, 1, arabic.rows[1])
         )
     }
 
     @Test
-    fun arabicThirdRowMatchesAgreedPhysicalLeftToRightOrder() {
+    fun arabicThirdRowMatchesStandardArabic101Order() {
         val arabic = KeyboardLanguages.find("ar-EG")
         assertEquals(
-            listOf("ذ", "ء", "ؤ", "ر", "ى", "ة", "و", "ز", "ظ", "د"),
+            listOf("د", "ظ", "ز", "و", "ة", "ؤ", "ر", "ى", "ء", "ذ"),
             KeyboardLanguages.visualKeysForDisplay(arabic, 2, arabic.rows[2])
         )
     }

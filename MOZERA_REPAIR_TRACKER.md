@@ -104,3 +104,12 @@ implementation and verification rules above are satisfied.
 - Runtime behavior must be tested separately from CI.
 - Physical-device-only behavior must remain marked unverified until tested on a device.
 - Do not close an item based only on a commit message or successful build.
+
+## User feedback fix (2026-12-23): standard Arabic101 row order
+The shipped Arabic rows were stored mirrored (ج ح خ … ص ض) — user feedback
+called the arrangement "very bad". Rows restored to the standard
+Arabic101/Gboard order, verified against the Arabic101 reference diagram
+and a Gboard Arabic screenshot: row1 ض ص ث ق ف غ ع ه خ ح ج, row2
+ش س ي ب ل ا ت ن م ك ط, row3 د ظ ز و ة ؤ ر ى ء ذ. KeyboardLanguagesTest
+row expectations updated (renamed to MatchesStandardArabic101Order).
+The English layout is untouched (not mirrored). Tests: full suite green.

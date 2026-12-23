@@ -14,14 +14,16 @@ data class KeyboardLanguage(
 )
 
 object KeyboardLanguages {
-    // MOZERA's agreed Arabic phone layout. Entries are stored in the
-    // physical left-to-right child order because the IME row is LTR.
-    // Rows are stored in the exact physical left-to-right order used by
-    // the IME container. Do not reverse them again during rendering.
+    // Standard Arabic (101) / Gboard-compatible phone layout. The previous
+    // revision stored every row mirrored (ج…ض); users read it as a broken
+    // arrangement. Rows now follow the reference order confirmed against the
+    // Arabic101 diagram and a Gboard Arabic screenshot (2026-12-23 feedback).
+    // Entries are stored in the physical left-to-right child order because
+    // the IME row is LTR. Do not reverse them again during rendering.
     private val arabicRows = listOf(
-        listOf("ج", "ح", "خ", "ه", "ع", "غ", "ف", "ق", "ث", "ص", "ض"),
-        listOf("ط", "ك", "م", "ن", "ت", "ا", "ل", "ب", "ي", "س", "ش"),
-        listOf("ذ", "ء", "ؤ", "ر", "ى", "ة", "و", "ز", "ظ", "د")
+        listOf("ض", "ص", "ث", "ق", "ف", "غ", "ع", "ه", "خ", "ح", "ج"),
+        listOf("ش", "س", "ي", "ب", "ل", "ا", "ت", "ن", "م", "ك", "ط"),
+        listOf("د", "ظ", "ز", "و", "ة", "ؤ", "ر", "ى", "ء", "ذ")
     )
     private val qwerty = listOf(
         listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
@@ -117,9 +119,9 @@ object KeyboardLanguages {
     )
 
     /**
-     * One dependable Arabic layout instead of cosmetic profile variants.
-     * The alif is aligned directly beneath ha and dal is kept at the
-     * bottom-right physical position by the service's RTL-aware rendering.
+     * One dependable Arabic layout instead of cosmetic profile variants —
+     * the standard Arabic101/Gboard arrangement (rows verified against the
+     * reference diagram and a Gboard screenshot on2026-12-23).
      */
     fun rowsForStyle(language: KeyboardLanguage, style: String): List<List<String>> =
         language.rows
