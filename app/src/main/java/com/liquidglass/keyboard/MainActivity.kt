@@ -966,44 +966,108 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun actionButton(label: String, icon: String, onClick: () -> Unit): Button {
-        return Button(this).apply {
-            text = "$icon   $label"
-            isAllCaps = false
-            textSize = 13f
-            setTextColor(textPrimary)
+    // --- Gboard-style settings rows (repair group 14) ---------------------
+    // Flat rows inside the section cards: leading round icon chip, label,
+    // trailing chevron, divider underneath — matching the reference settings
+    // screenshots (2026-12-23).
+
+    private fun rowChip(icon: String): TextView = TextView(this).apply {
+        text = icon
+        textSize = 13f
+        gravity = Gravity.CENTER
+        setTextColor(textPrimary)
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(android.graphics.Color.argb(0x26, 0xFF, 0xFF, 0xFF))
+        }
+    }
+
+    private fun rowDivider(): android.view.View =
+        android.view.View(this).apply { setBackgroundColor(line) }
+
+    private fun gboardRowContent(label: String): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minHeight = dp(48)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = GlassMaterial.surfaceStateDrawable(this@MainActivity, 14, true)
-            layoutParams = fullWidth().apply { bottomMargin = dp(8) }
-            setOnClickListener { onClick() }
+            isClickable = true
+            isFocusable = true
+            minimumHeight = dp(50)
+            setPadding(dp(4), dp(7), dp(4), dp(7))
+            addView(TextView(this@MainActivity).apply {
+                text = label
+                textSize = 14f
+                setTextColor(textPrimary)
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(TextView(this@MainActivity).apply {
+                text = "›"
+                textSize = 19f
+                setTextColor(textSecondary)
+                setPadding(dp(8), 0, dp(4), 0)
+            })
         }
     }
 
-    private fun vectorActionButton(label: String, iconRes: Int, onClick: () -> Unit): Button {
-        val button = actionButton(label, "", onClick).apply {
-            text = label
-            layoutDirection = android.view.View.LAYOUT_DIRECTION_RTL
-            compoundDrawablePadding = dp(12)
-            setCompoundDrawablesRelativeWithIntrinsicBounds(iconRes, 0, 0, 0)
-            setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(textPrimary))
+    private fun gboardRow(icon: String, label: String, onClick: () -> Unit): LinearLayout {
+        val content = gboardRowContent(label)
+        content.setOnClickListener { onClick() }
+        content.addView(rowChip(icon), 0, LinearLayout.LayoutParams(dp(30), dp(30)).apply {
+            marginEnd = dp(12)
+        })
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(content, fullWidth())
+            addView(rowDivider(), fullWidth())
         }
-        return button
     }
 
-    private fun settingSwitch(label: String, initial: Boolean, onChange: (Boolean) -> Unit): Switch {
-        return Switch(this).apply {
+    private fun actionButton(label: String, icon: String, onClick: () -> Unit): LinearLayout =
+        gboardRow(icon, label, onClick)
+
+    private fun vectorActionButton(label: String, iconRes: Int, onClick: () -> Unit): LinearLayout {
+        val content = gboardRowContent(label)
+        content.setOnClickListener { onClick() }
+        content.addView(ImageView(this).apply {
+            setImageResource(iconRes)
+            contentDescription = label
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setColorFilter(textPrimary)
+            setPadding(dp(7), dp(7), dp(7), dp(7))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(android.graphics.Color.argb(0x26, 0xFF, 0xFF, 0xFF))
+            }
+        }, 0, LinearLayout.LayoutParams(dp(30), dp(30)).apply {
+            marginEnd = dp(12)
+        })
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(content, fullWidth())
+            addView(rowDivider(), fullWidth())
+        }
+    }
+
+    private fun settingSwitch(label: String, initial: Boolean, onChange: (Boolean) -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(50)
+            setPadding(dp(4), dp(5), dp(4), dp(5))
+        }
+        row.addView(Switch(this).apply {
             text = label
             isChecked = initial
             setTextColor(textPrimary)
-            textSize = 13f
-            minHeight = dp(48)
-            setPadding(dp(2), dp(5), dp(2), dp(5))
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnCheckedChangeListener { _, checked ->
                 onChange(checked)
                 notifyKeyboardSettingsChanged()
             }
+        })
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(row, fullWidth())
+            addView(rowDivider(), fullWidth())
         }
     }
 
