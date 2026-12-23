@@ -1213,7 +1213,14 @@ class LiquidGlassImeService : InputMethodService() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
-        panel.addView(chipRow)
+        val chipScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(chipRow)
+        }
+        panel.addView(chipScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
 
         val actionScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
