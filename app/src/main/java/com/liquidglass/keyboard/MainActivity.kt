@@ -128,7 +128,7 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(hero, fullWidth().apply { bottomMargin = dp(14) })
 
-        val setup = section("البدء السريع", "تفعيل MOZERA واختيارها كلوحة المفاتيح الأساسية")
+        val setup = section("البدء السريع", "تفعيل MOZERA واختيارها كلوحة المفاتيح الأساسية", "⌨")
         setup.addView(actionButton("فتح إعدادات لوحات المفاتيح", "⚙") {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
         })
@@ -138,7 +138,7 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(setup)
 
-        val language = section("اللغات والتخطيط", "إدارة لغة الكتابة وسلوك مفاتيح التبديل")
+        val language = section("اللغات والتخطيط", "إدارة لغة الكتابة وسلوك مفاتيح التبديل", "🌐")
         val languageStatus = TextView(this).apply {
             text = "لغة الكتابة الحالية: ${activeLanguage.name}"
             setTextColor(getColor(R.color.mozera_text_secondary))
@@ -185,7 +185,7 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(language)
 
-        val appearance = section("المظهر والراحة", "ضبط حجم المفاتيح وهدوء الواجهة")
+        val appearance = section("المظهر والراحة", "ضبط حجم المفاتيح وهدوء الواجهة", "◈")
         addSlider(appearance, "ارتفاع المفاتيح", KeyboardPrefs.getKeyHeightDp(this), 42, 74, " dp") {
             KeyboardPrefs.setKeyHeightDp(this, it)
             refreshLiveKeyboardPreview()
@@ -311,7 +311,7 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(appearance)
 
-        val tools = section("شريط الأدوات والاقتراحات", "اختيار الأدوات التي تظهر أعلى لوحة المفاتيح")
+        val tools = section("شريط الأدوات والاقتراحات", "اختيار الأدوات التي تظهر أعلى لوحة المفاتيح", "☷")
         tools.addView(actionButton("تخصيص ترتيب وأدوات الشريط", "☷") { showToolbarCustomizer() })
         tools.addView(settingSwitch("إظهار اقتراحات الكلمات والعبارات", KeyboardPrefs.isShowSuggestionsEnabled(this)) {
             KeyboardPrefs.setShowSuggestionsEnabled(this, it)
@@ -341,7 +341,7 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(tools)
 
-        val smart = section("الصوت والترجمة", "تحكم فعلي في الأدوات والنماذج المستخدمة")
+        val smart = section("الصوت والترجمة", "تحكم فعلي في الأدوات والنماذج المستخدمة", "✦")
         smart.addView(settingSwitch("تفعيل الترجمة داخل الكيبورد", KeyboardPrefs.isTranslationEnabled(this)) {
             KeyboardPrefs.setTranslationEnabled(this, it)
         })
@@ -363,7 +363,7 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(smart)
 
-        val privacy = section("الخصوصية والتحكم", "حماية الحقول الحساسة وتقليل البيانات المعالجة")
+        val privacy = section("الخصوصية والتحكم", "حماية الحقول الحساسة وتقليل البيانات المعالجة", "🔒")
         privacy.addView(infoRow("حقول كلمات المرور", "يتم تعطيل اقتراحات الكتابة تلقائيًا في حقول كلمات المرور المعروفة. لا تستخدم الإملاء الصوتي داخل الحقول الحساسة."))
         privacy.addView(settingSwitch("حفظ الإيميلات وأرقام الهاتف في القاموس الشخصي", KeyboardPrefs.isPersonalDataLearningEnabled(this)) {
             KeyboardPrefs.setPersonalDataLearningEnabled(this, it)
@@ -383,7 +383,7 @@ class MainActivity : AppCompatActivity() {
         privacy.addView(infoRow("التحكم في الاقتراحات", "يمكن إيقاف شريط الاقتراحات من قسم شريط الأدوات والاقتراحات."))
         root.addView(privacy)
 
-        val identity = section("حول MOZERA", "هوية التطبيق وإصدار البناء")
+        val identity = section("حول MOZERA", "هوية التطبيق وإصدار البناء", "ℹ")
         identity.addView(infoRow("الإصدار", "MOZERA 2.1 • Android Keyboard"))
         identity.addView(infoRow("التصميم", "واجهة داكنة هادئة، تباين واضح، وحركة أقل أثناء الكتابة."))
         identity.addView(actionButton("اختيار أيقونة التطبيق", "◈") {
@@ -970,19 +970,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun section(title: String, description: String): LinearLayout {
+    private fun section(title: String, description: String, icon: String = ""): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(17), dp(16), dp(15))
             background = cardBackground(22, false)
             elevation = dp(2).toFloat()
         }
-        card.addView(TextView(this).apply {
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        if (icon.isNotEmpty()) {
+            titleRow.addView(TextView(this@MainActivity).apply {
+                text = icon
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(textPrimary)
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(android.graphics.Color.argb(0x26, 0xFF, 0xFF, 0xFF))
+                }
+            }, LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(10) })
+        }
+        titleRow.addView(TextView(this@MainActivity).apply {
             text = title
             setTextColor(textPrimary)
             textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
         })
+        card.addView(titleRow)
         card.addView(TextView(this).apply {
             text = description
             setTextColor(textSecondary)
