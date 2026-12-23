@@ -2493,6 +2493,11 @@ class LiquidGlassImeService : InputMethodService() {
                         touchCancelled = false
                         alternativePopup = null
                         view.isPressed = true
+                        // LiquidGboard-style spring press: the key dips while
+                        // held (skipped when reduced motion is on).
+                        if (!KeyboardPrefs.isReducedMotionEnabled(this@LiquidGlassImeService)) {
+                            view.animate().scaleX(0.96f).scaleY(0.96f).setDuration(70).start()
+                        }
                         handler.removeCallbacks(longPressAction)
                         val configuredDuration = KeyboardPrefs.getLongPressDurationMs(this@LiquidGlassImeService)
                         val effectiveDuration = if (configuredDuration == LongPressDurationPolicy.USE_SYSTEM_DEFAULT) {
@@ -2528,6 +2533,7 @@ class LiquidGlassImeService : InputMethodService() {
                     MotionEvent.ACTION_UP -> {
                         handler.removeCallbacks(longPressAction)
                         view.isPressed = false
+                        view.animate().scaleX(1f).scaleY(1f).setDuration(90).start()
                         if (touchCancelled) {
                             touchCancelled = false
                             true
@@ -2556,6 +2562,7 @@ class LiquidGlassImeService : InputMethodService() {
                         handler.removeCallbacks(longPressAction)
                         touchCancelled = false
                         view.isPressed = false
+                        view.animate().scaleX(1f).scaleY(1f).setDuration(90).start()
                         alternativePopup?.finish(commitSelection = false)
                         alternativePopup = null
                         true
@@ -3223,6 +3230,9 @@ class LiquidGlassImeService : InputMethodService() {
     override fun onDestroy() {
         isDeleting = false
         handler.removeCallbacks(deleteRunnable)
+        // Drops the suggestion debounce and any other pending posts (group15
+        // lifecycle hygiene).
+        handler.removeCallbacksAndMessages(null)
         activeTranslator?.close()
         activeTranslator = null
         languageIdentifier?.close()
