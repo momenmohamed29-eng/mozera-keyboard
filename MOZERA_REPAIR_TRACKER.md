@@ -75,6 +75,29 @@ implementation and verification rules above are satisfied.
   anchoring on real screens/densities, finger-tracking feel, scroll
   edge-behavior, readability at large font scale, vibration feedback.
 
+###2026-12-23 — Group3 (floating keyboard): real draggable IME window implemented; device verification pending
+
+- Implemented floating mode on the IME's own window (not the settings
+  preview): width via `FloatingKeyboardPolicy.windowWidthPx` (78% of screen,
+  min dp260, never wider than the screen), gravity `TOP or CENTER_HORIZONTAL`,
+  persisted x/y offsets in `KeyboardPrefs` (floating_mode/offset keys).
+- Docked system attributes (width/height/gravity/x/y) are captured once
+  before any floating mutation, so returning to docked restores the exact
+  original window shape.
+- Drag grip ("≡") and dock button ("▼") are inserted at the start of the
+  toolbar only while floating; dragging updates window attributes live with
+  `FloatingKeyboardPolicy.clampOffset` (window always fully on screen,
+  dp8 margin) and persists the offset on release; dock resets offset+mode
+  and rebuilds the input view.
+- Settings: "لوحة عائمة قابلة للتحريك" switch in اللغات والتخطيط notifies the
+  IME through the existing `notifyKeyboardSettingsChanged()` broadcast path.
+- `FloatingKeyboardPolicyTest` (9 tests): width fraction/min/screen caps,
+  drag clamping on all four edges, oversized-window top pin.
+- Device checks still required before closing group3: drag feel/latency,
+  window relayout on orientation change, typing accuracy while floating,
+  behavior across OEM IME window managers, panel interactions (emoji/
+  clipboard/translation) inside the narrower window.
+
 ## Verification rules
 
 - Unit tests and Android build must pass after code changes.

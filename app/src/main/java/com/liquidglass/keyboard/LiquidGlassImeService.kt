@@ -216,6 +216,7 @@ class LiquidGlassImeService : InputMethodService() {
         lastRenderedSuggestions = emptyList()
         applyPreferredRefreshRate()
         applyGlassWindowEffect()
+        applyFloatingWindow()
         val keyHeightDp = KeyboardPrefs.getKeyHeightDp(this)
 
         val root = LinearLayout(this).apply {
@@ -236,6 +237,10 @@ class LiquidGlassImeService : InputMethodService() {
             // Toolbar and keys share one continuous glass body.
             background = ColorDrawable(Color.TRANSPARENT)
             elevation = 0f
+        }
+        // Floating mode exposes a drag grip and a dock button first in the bar.
+        floatingToolbarControls().forEach { control ->
+            topBar.addView(control, LinearLayout.LayoutParams(dp(34), dp(40)))
         }
         val quickButton = makeIconActionButton(R.drawable.ic_tool_sparkle, "الأدوات السريعة") {
             isQuickSettingsVisible = !isQuickSettingsVisible
@@ -2965,6 +2970,139 @@ class LiquidGlassImeService : InputMethodService() {
         // This is a compositor preference hint, not a promise of rendered FPS.
         params.preferredRefreshRate = requestedRate.toFloat()
         imeWindow.attributes = params
+    }
+
+    // --- Floating keyboard window (repair group3) -------------------------
+
+    // Captured once while the window still has its docked system shape so
+    // docking restores exactly the original width/height/gravity/offset.
+    private var dockedWidth: Int = Int.MIN_VALUE
+    private var dockedHeight: Int = Int.MIN_VALUE
+    private var dockedGravity: Int = 0
+    private var dockedX: Int = 0
+    private var dockedY: Int = 0
+
+    /**
+     * Resize/move the IME's own window between the docked system shape and
+     * the floating shape (smaller width, gravity TOP or CENTER_HORIZONTAL,
+     * persisted x/y offsets). Always re-clamps through
+     * [FloatingKeyboardPolicy] so the window cannot land off screen.
+     */
+    private fun applyFloatingWindow() {
+        val imeWindow = window?.window ?: return
+        val attrs = imeWindow.attributes
+        if (dockedWidth == Int.MIN_VALUE) {
+            dockedWidth = attrs.width
+            dockedHeight = attrs.height
+            dockedGravity = attrs.gravity
+            dockedX = attrs.x
+            dockedY = attrs.y
+        }
+        val dm = resources.displayMetrics
+        if (KeyboardPrefs.isFloatingMode(this)) {
+            val width = FloatingKeyboardPolicy.windowWidthPx(dm.widthPixels, minPx = dp(260))
+            val (savedX, savedY) = KeyboardPrefs.getFloatingOffset(this)
+            val (x, y) = FloatingKeyboardPolicy.clampOffset(
+                x = savedX,
+                y = savedY,
+                windowWidth = width,
+                windowHeight = imeWindow.decorView.height.takeIf { it > 0 } ?: dm.heightPixels / 3,
+                screenWidth = dm.widthPixels,
+                screenHeight = dm.heightPixels,
+                margin = dp(8)
+            )
+            attrs.width = width
+            attrs.height = android.view.WindowManager.LayoutParams.WRAP_CONTENT
+            attrs.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            attrs.x = x
+            attrs.y = y
+        } else {
+            attrs.width = dockedWidth
+            attrs.height = dockedHeight
+            attrs.gravity = dockedGravity
+            attrs.x = dockedX
+            attrs.y = dockedY
+        }
+        imeWindow.attributes = attrs
+    }
+
+    /** Grip + dock controls inserted at the start of the toolbar when floating. */
+    private fun floatingToolbarControls(): List<View> {
+        if (!KeyboardPrefs.isFloatingMode(this)) return emptyList()
+        val grip = makeActionButton("≡") { }.apply {
+            contentDescription = "تحريك اللوحة العائمة"
+            textSize = 16f
+        }
+        attachFloatingDrag(grip)
+        val dock = makeActionButton("▼") {
+            KeyboardPrefs.setFloatingMode(this, false)
+            KeyboardPrefs.setFloatingOffset(this, 0, 0)
+            applyFloatingWindow()
+            setInputView(onCreateInputView())
+        }.apply {
+            contentDescription = "إرجاع اللوحة إلى أسفل الشاشة"
+            textSize = 16f
+        }
+        return listOf(grip, dock)
+    }
+
+    /**
+     * Drag the whole floating window by moving the grip. Offsets are clamped
+     * live through [FloatingKeyboardPolicy] and persisted on release.
+     */
+    private fun attachFloatingDrag(handle: View) {
+        var startRawX = 0f
+        var startRawY = 0f
+        var startX = 0
+        var startY = 0
+        var dragging = false
+        handle.setOnTouchListener { _, event ->
+            val imeWindow = window?.window ?: return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragging = true
+                    startRawX = event.rawX
+                    startRawY = event.rawY
+                    startX = imeWindow.attributes.x
+                    startY = imeWindow.attributes.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragging) {
+                        false
+                    } else {
+                        val dm = resources.displayMetrics
+                        val attrs = imeWindow.attributes
+                        val (x, y) = FloatingKeyboardPolicy.clampOffset(
+                            x = startX + (event.rawX - startRawX).toInt(),
+                            y = startY + (event.rawY - startRawY).toInt(),
+                            windowWidth = attrs.width,
+                            windowHeight = imeWindow.decorView.height.takeIf { it > 0 }
+                                ?: dm.heightPixels / 3,
+                            screenWidth = dm.widthPixels,
+                            screenHeight = dm.heightPixels,
+                            margin = dp(8)
+                        )
+                        attrs.x = x
+                        attrs.y = y
+                        imeWindow.attributes = attrs
+                        true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        dragging = false
+                        KeyboardPrefs.setFloatingOffset(
+                            this,
+                            imeWindow.attributes.x,
+                            imeWindow.attributes.y
+                        )
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     private fun dp(value: Int): Int =

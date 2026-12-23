@@ -167,6 +167,11 @@ class MainActivity : AppCompatActivity() {
         language.addView(settingSwitch("السحب على زر المسافة لتبديل اللغة", KeyboardPrefs.isSpaceSwipeLanguageEnabled(this)) {
             KeyboardPrefs.setSpaceSwipeLanguageEnabled(this, it)
         })
+        language.addView(settingSwitch("لوحة عائمة قابلة للتحريك", KeyboardPrefs.isFloatingMode(this)) { enabled ->
+            KeyboardPrefs.setFloatingMode(this, enabled)
+            if (!enabled) KeyboardPrefs.setFloatingOffset(this, 0, 0)
+            notifyKeyboardSettingsChanged()
+        })
         language.addView(actionButton("محتوى زر المسافة", "␣") {
             val labels = arrayOf("إظهار اسم اللغة", "إخفاء النص")
             val values = arrayOf("language", "hidden")

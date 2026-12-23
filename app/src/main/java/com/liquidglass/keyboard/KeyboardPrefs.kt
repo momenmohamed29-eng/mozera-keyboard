@@ -32,6 +32,9 @@ object KeyboardPrefs {
     private const val KEY_PREFERRED_REFRESH_RATE = "preferred_refresh_rate"
     private const val KEY_LONG_PRESS_DURATION_MS = "long_press_duration_ms"
     private const val KEY_AUTOMATIC_LANGUAGE_DETECTION = "automatic_language_detection"
+    private const val KEY_FLOATING_MODE = "floating_mode"
+    private const val KEY_FLOATING_X = "floating_offset_x"
+    private const val KEY_FLOATING_Y = "floating_offset_y"
 
     fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -276,5 +279,23 @@ object KeyboardPrefs {
 
     fun setHapticEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_HAPTIC, enabled).apply()
+    }
+
+    /** Floating (draggable) keyboard window — repair group3. */
+    fun isFloatingMode(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_FLOATING_MODE, false)
+
+    fun setFloatingMode(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_FLOATING_MODE, enabled).apply()
+    }
+
+    fun getFloatingOffset(context: Context): Pair<Int, Int> =
+        Pair(
+            prefs(context).getInt(KEY_FLOATING_X, 0),
+            prefs(context).getInt(KEY_FLOATING_Y, 0)
+        )
+
+    fun setFloatingOffset(context: Context, x: Int, y: Int) {
+        prefs(context).edit().putInt(KEY_FLOATING_X, x).putInt(KEY_FLOATING_Y, y).apply()
     }
 }
