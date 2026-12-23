@@ -121,6 +121,9 @@ class LiquidGlassImeService : InputMethodService() {
             isEmojiPanelVisible = false
             handler.post { setInputView(onCreateInputView()) }
         }
+        // Adaptive labels: resume cross-layer colour sampling on the live
+        // keyboard (stopped when the input view finished last time).
+        inputRootRef?.get()?.let { HonorGlassBridge.resume(it) }
         if (!clipboardListenerRegistered) {
             clipboardManager.addPrimaryClipChangedListener(clipboardChangeListener)
             clipboardListenerRegistered = true
@@ -144,6 +147,7 @@ class LiquidGlassImeService : InputMethodService() {
     }
     override fun onFinishInputView(finishingInput: Boolean) {
         dismissKeyPreview()
+        HonorGlassBridge.stop()
         if (isTranslationPanelVisible) finishLiveTranslation()
         if (clipboardListenerRegistered) {
             runCatching { clipboardManager.removePrimaryClipChangedListener(clipboardChangeListener) }
@@ -672,7 +676,7 @@ class LiquidGlassImeService : InputMethodService() {
         if (oneHandMode == OneHandModePolicy.OFF || KeyboardPrefs.isFloatingMode(this) ||
             isClipboardPanelVisible
         ) {
-            return root
+            return bindHonorGlass(root)
         }
         val wrapper = FrameLayout(this).apply {
             layoutParams = ViewGroup.LayoutParams(
@@ -705,7 +709,22 @@ class LiquidGlassImeService : InputMethodService() {
                 }
             }
         )
-        return wrapper
+        return bindHonorGlass(wrapper)
+    }
+
+    private var inputRootRef: java.lang.ref.WeakReference<View>? = null
+
+    /**
+     * Real MagicOS liquid glass (LiquidGboard's HonorGlass recipe): window
+     * blur behind the keyboard, body material with edge light, per-key
+     * lens materials, and the cross-layer colour picker that glides the
+     * labels white↔black with the app behind. No-ops on non-Honor firmware.
+     */
+    private fun bindHonorGlass(v: View): View {
+        inputRootRef = java.lang.ref.WeakReference(v)
+        HonorGlassBridge.applyWindowMaterial(v, 18f)
+        HonorGlassBridge.onKeyboardRebuilt(v)
+        return v
     }
 
     /**
@@ -2669,6 +2688,8 @@ class LiquidGlassImeService : InputMethodService() {
             elevation = dp(1).toFloat()
             isClickable = true
             isFocusable = true
+            // MagicOS: the key becomes a real glass lens (backdrop refraction).
+            HonorGlassBridge.applyKeyMaterial(this, 12)
 
             val touchSlop = ViewConfiguration.get(this@LiquidGlassImeService).scaledTouchSlop
             var downRawX = 0f
@@ -2713,6 +2734,7 @@ class LiquidGlassImeService : InputMethodService() {
                         touchCancelled = false
                         alternativePopup = null
                         view.isPressed = true
+                        HonorGlassBridge.lastTouchAt = android.os.SystemClock.uptimeMillis()
                         // Gboard-style key preview: the pressed character
                         // floats directly above its own key from the very
                         // first touch (user feedback: single tap must show
