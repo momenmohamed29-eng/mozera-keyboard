@@ -670,7 +670,9 @@ class MainActivity : AppCompatActivity() {
             if (language.isArabic) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
         livePreviewToolbarLabel?.text =
             if (language.isArabic) "اقتراحات ذكية" else "Smart suggestions"
-        val keyHeight = (KeyboardPrefs.getKeyHeightDp(this) * 0.58f).toInt().coerceIn(27, 43)
+        // Full-size preview (repair group 5): render keys at the real
+        // configured height so settings changes show the true result.
+        val keyHeight = KeyboardPrefs.getKeyHeightDp(this)
         val opacity = KeyboardPrefs.getGlassOpacity(this)
         val tint = Color.argb((opacity * 1.65f).toInt().coerceIn(28, 165), 241, 238, 243)
         val toolbarTint = Color.argb((opacity * 1.4f).toInt().coerceIn(24, 140), 241, 238, 243)
@@ -694,9 +696,10 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
         }
+        // Mirrors the live IME bottom row (symbols, globe, space, comma,
+        // emoji, period, enter) so preview and keyboard never drift.
         val bottomKeys = listOf(
             Triple(KeyboardLayoutPolicy.symbolsKeyLabel(language.isArabic), 1.35f, "symbols"),
-            Triple("☻", 1f, "emoji"),
             Triple("🌐", 1f, "language"),
             Triple(
                 if (KeyboardPrefs.getSpacebarContent(this) == "hidden") "‹   ›"
@@ -705,6 +708,7 @@ class MainActivity : AppCompatActivity() {
                 "space"
             ),
             Triple(KeyboardLayoutPolicy.commaKeyLabel(language.isArabic), 0.85f, "comma"),
+            Triple("☻", 1f, "emoji"),
             Triple(".", 0.85f, "period"),
             Triple("↵", 1.2f, "enter")
         )
@@ -768,7 +772,7 @@ class MainActivity : AppCompatActivity() {
             val key = TextView(this).apply {
                 text = label
                 gravity = Gravity.CENTER
-                textSize = 11f
+                textSize = 13f
                 setTextColor(textPrimary)
                 background = GlassMaterial.surfaceStateDrawable(
                     this@MainActivity,
