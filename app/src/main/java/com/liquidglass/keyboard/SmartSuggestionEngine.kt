@@ -286,6 +286,209 @@ object SmartSuggestionEngine {
         "morning" to listOf("everyone", "friend", "team")
     )
 
+    // ---- Gboard-quality next-word engine -----------------------------------
+    // Curated maps above stay FIRST (locked by tests); these seeded pairs
+    // extend every key with the everyday continuations a Gboard user expects,
+    // plus two-word contexts ("ان شاء" → الله) tried before unigrams.
+    private val englishNextSeed: Map<String, List<String>> = mapOf(
+        "i" to listOf("am", "will", "have", "want", "need", "was", "can", "just"),
+        "you" to listOf("are", "can", "will", "should", "must", "know", "want", "need"),
+        "we" to listOf("are", "can", "will", "should", "need", "have"),
+        "he" to listOf("is", "will", "can", "has"),
+        "she" to listOf("is", "will", "can", "has"),
+        "it" to listOf("is", "was", "will", "can"),
+        "this" to listOf("is", "was", "will", "one"),
+        "that" to listOf("is", "was", "will", "one"),
+        "is" to listOf("not", "the", "a", "so"),
+        "are" to listOf("not", "the", "a", "you"),
+        "was" to listOf("not", "the", "a", "so"),
+        "were" to listOf("not", "the", "a", "you"),
+        "have" to listOf("been", "a", "the", "no", "you"),
+        "has" to listOf("been", "a", "the", "no"),
+        "had" to listOf("been", "a", "the", "no"),
+        "do" to listOf("not", "you", "we", "i"),
+        "does" to listOf("not", "you", "it", "he"),
+        "did" to listOf("not", "you", "we", "i"),
+        "can" to listOf("you", "i", "we", "be", "help"),
+        "could" to listOf("you", "i", "we", "be", "help"),
+        "would" to listOf("you", "i", "we", "be", "like"),
+        "should" to listOf("you", "i", "we", "be", "go"),
+        "will" to listOf("be", "not", "have", "you", "do"),
+        "shall" to listOf("we", "i", "be"),
+        "not" to listOf("sure", "now", "yet", "at", "really"),
+        "in" to listOf("the", "a", "your", "me", "case"),
+        "on" to listOf("the", "a", "your", "me", "time"),
+        "at" to listOf("the", "least", "home", "work", "once"),
+        "to" to listOf("the", "a", "your", "me", "be"),
+        "from" to listOf("the", "a", "your", "me", "home"),
+        "with" to listOf("the", "a", "your", "me", "you"),
+        "of" to listOf("the", "a", "your", "me", "course"),
+        "for" to listOf("the", "a", "your", "me", "you"),
+        "my" to listOf("friend", "name", "mom", "dad", "house", "phone", "email", "team", "opinion"),
+        "your" to listOf("friend", "name", "help", "opinion", "time", "choice"),
+        "our" to listOf("team", "plan", "friend", "home", "time"),
+        "and" to listOf("the", "a", "i", "you", "we"),
+        "but" to listOf("the", "a", "i", "you", "we"),
+        "or" to listOf("the", "a", "i", "you", "we"),
+        "because" to listOf("i", "you", "we", "the", "it"),
+        "so" to listOf("i", "you", "we", "the", "that"),
+        "then" to listOf("i", "you", "we", "the"),
+        "what" to listOf("are", "is", "do", "did", "you", "can", "time"),
+        "where" to listOf("are", "is", "do", "did", "you", "can"),
+        "when" to listOf("are", "is", "do", "did", "you", "can"),
+        "why" to listOf("are", "is", "do", "did", "you", "not"),
+        "how" to listOf("are", "is", "do", "did", "you", "can", "much"),
+        "who" to listOf("is", "are", "you", "know", "said"),
+        "hello" to listOf("there", "friend", "everyone"),
+        "hi" to listOf("there", "friend", "everyone"),
+        "hey" to listOf("there", "friend", "everyone"),
+        "good" to listOf("morning", "night", "luck", "idea", "job", "to", "point"),
+        "thank" to listOf("you", "god", "him", "her", "them"),
+        "nice" to listOf("to", "day", "meeting", "try", "work"),
+        "see" to listOf("you", "the", "a", "what", "how"),
+        "let" to listOf("me", "us", "you", "the"),
+        "need" to listOf("to", "a", "the", "help", "you"),
+        "want" to listOf("to", "a", "the", "know", "you"),
+        "going" to listOf("to", "be", "on", "with"),
+        "just" to listOf("a", "the", "one", "wanted", "saying"),
+        "now" to listOf("you", "i", "the", "we"),
+        "here" to listOf("is", "we", "you", "i", "goes"),
+        "there" to listOf("is", "are", "no", "a", "you"),
+        "come" to listOf("on", "here", "with", "back"),
+        "give" to listOf("me", "you", "it", "a"),
+        "take" to listOf("care", "a", "the", "look", "time"),
+        "call" to listOf("me", "you", "back", "later"),
+        "send" to listOf("it", "me", "you", "the", "later"),
+        "check" to listOf("this", "your", "the", "out"),
+        "ok" to listOf("thanks", "i", "will", "sure"),
+        "okay" to listOf("thanks", "i", "will", "sure"),
+        "sure" to listOf("i", "thing", "thanks", "no"),
+        "maybe" to listOf("i", "we", "you", "later"),
+        "please" to listOf("i", "you", "send", "help"),
+        "sorry" to listOf("about", "i", "for", "if"),
+        "wait" to listOf("for", "a", "me", "a minute"),
+        "done" to listOf("with", "a", "the", "already"),
+        "all" to listOf("right", "the", "a", "you"),
+        "right" to listOf("now", "away", "here", "now"),
+        "home" to listOf("soon", "later", "now", "tonight"),
+        "later" to listOf("today", "tonight", "this", "on"),
+        "today" to listOf("i", "we", "the", "is"),
+        "tomorrow" to listOf("i", "we", "morning", "at"),
+        "meeting" to listOf("today", "tomorrow", "at", "was"),
+        "about" to listOf("the", "a", "your", "it"),
+        "meeting" to listOf("today", "tomorrow", "at", "was")
+    ).mapKeys { KeyboardTextNormalizer.normalize(it.key) }
+
+    private val arabicNextSeed: Map<String, List<String>> = mapOf(
+        "انا" to listOf("هعمل", "هبعت", "عايز", "محتاج", "كتبت", "أكيد", "ممكن"),
+        "انت" to listOf("عايز", "محتاج", "قولتلي", "جاهز", "شفت"),
+        "احنا" to listOf("هنعمل", "معاك", "متفقين", "بانتظارك"),
+        "هو" to listOf("قال", "عمل", "عايز", "شاف"),
+        "هي" to listOf("قالت", "عملت", "عايزه", "شفت"),
+        "ليه" to listOf("ايه", "كده", "متأخر", "مش كده"),
+        "ايه" to listOf("الجديد", "الرأي", "حصل", "القصة"),
+        "فين" to listOf("انت", "القطة", "المكان", "الوقت"),
+        "امتى" to listOf("هتيجي", "نتقابل", "الشغل", "عندك"),
+        "ازاي" to listOf("انت", "الحال", "عاملينها", "تحصل"),
+        "مين" to listOf("ده", "قال", "جه", "اللي"),
+        "تعمل" to listOf("ايه", "ده", "كده", "النهارده"),
+        "نعمل" to listOf("ايه", "كده", "مع بعض", "بكرة"),
+        "عايز" to listOf("اعرف", "اشوف", "اساعدك", "اسأل"),
+        "محتاج" to listOf("مساعدة", "فلوس", "وقت", "رأيك"),
+        "هعمل" to listOf("كده", "معاك", "ايه", "النهارده"),
+        "هبعت" to listOf("لك", "الصور", "الملف", "بكرة"),
+        "لو" to listOf("سمحت", "عندك", "تقدر", "عايز"),
+        "بعد" to listOf("كده", "شوية", "الميعاد", "بكرة"),
+        "قبل" to listOf("كده", "شوية", "الميعاد", "بكرة"),
+        "دلوقتي" to listOf("ايه", "تمام", "لسه", "هعمل"),
+        "بكرة" to listOf("الصبح", "ان شاء الله", "ايه", "هنبدأ"),
+        "النهارده" to listOf("ايه", "تمام", "شغل", "ميعاد"),
+        "يلا" to listOf("نبدأ", "بينا", "ماشي", "بيني وبينك"),
+        "تمام" to listOf("حاضر", "ماشي", "يلا", "ان شاء الله"),
+        "اكيد" to listOf("طبعا", "هعمل", "معاك", "ياريت"),
+        "مع" to listOf("بعض", "بعضنا", "اللي", "ربنا"),
+        "في" to listOf("البيت", "الشغل", "امان", "انتظر"),
+        "من" to listOf("فضلك", "امتي", "اول", "النهارده"),
+        "على" to listOf("فكرة", "طول", "طول", "طول"),
+        "لسه" to listOf("بدر", "مخلصش", "شوية", "تمام"),
+        "خلاص" to listOf("تمام", "كده", "عدينا", "جاهز"),
+        "قريب" to listOf("جدا", "هشوفك", "هتيجي", "هنقابله"),
+        "جدا" to listOf("شكرا", "كويس", "متأخر", "ممتنة"),
+        "كويس" to listOf("جدا", "حلو", "تمام", "ان شاء الله"),
+        "ماشي" to listOf("حاضر", "تمام", "يلا", "معاك"),
+        "حاضر" to listOf("طبعا", "يلا", "تمام", "ان شاء الله"),
+        "شكرا" to listOf("عليك", "لى", "جزيلا", "على كل شيء"),
+        "صباح" to listOf("الخير", "النور", "الفل", "السعادة"),
+        "مساء" to listOf("الخير", "النور", "الفل", "السعادة"),
+        "كل" to listOf("سنة", "حاجة", "واحد", "السنة"),
+        "يا" to listOf("رب", "كل سنة", "مرحبا", "حبيبي"),
+        "ان" to listOf("شاء الله", "شاء الله خير", "تمام", "شوية"),
+        "الحمد" to listOf("لله", "لله على كل حال", "لله كثيرا"),
+        "الله" to listOf("يكرمك", "يخليك", "يعافيك", "يستر عليك"),
+        "ربنا" to listOf("يكرمك", "يخليك", "يوفقك", "يحفظك"),
+        "اللي" to listOf("عندك", "حبيت", "قال", "يعمل"),
+        "مش" to listOf("عايز", "محتاج", "فكر", "مشكلة"),
+        "ممكن" to listOf("تساعدني", "توضحلي", "اسألك", "نشوف"),
+        "لما" to listOf("تقدر", "يخلص", "تجي", "تحب"),
+        "عشان" to listOf("كده", "ايه", "نعرف", "نعمل"),
+        "ده" to listOf("اللي", "حاجة", "كده", "جديد"),
+        "دي" to listOf("اللي", "حاجة", "كده", "جديدة"),
+        "عندك" to listOf("ايه", "مشكلة", "وقت", "فرصة"),
+        "معاك" to listOf("ايه", "حق", "الملفات", "الصور"),
+        "بعمل" to listOf("ايه", "كده", "معاك", "النهارده"),
+        "خليني" to listOf("اشرح", "أشوف", "أفكر", "أكلمك"),
+        "قولي" to listOf("ايه", "لى", "لو سمحت", "براحتك"),
+        "ابعت" to listOf("لى", "الصور", "الملف", "الرسالة"),
+        "شوف" to listOf("الملف", "الصور", "الرسالة", "معلش"),
+        "ابعتلي" to listOf("الصور", "الملف", "الرابط", "التفاصيل"),
+        "انتظر" to listOf("ردك", "يك", "الرد", "شوي"),
+        "مستني" to listOf("ردك", "يك", "الرد", "شوي"),
+        "ياريت" to listOf("تقدر", "تساعدني", "تفهم", "نشوف"),
+        "طبعا" to listOf("تمام", "هعمل", "معاك", "ياريت"),
+        "بالتأكيد" to listOf("تمام", "هعمل", "معاك", "ياريت"),
+        "وحشني" to listOf("كنت", "جدا", "اوى", "كل يوم"),
+        "بحب" to listOf("كنت", "جدا", "الكل", "الحياة"),
+        "الفل" to listOf("تمام", "عايز", "قولي", "جاهز")
+    ).mapKeys { KeyboardTextNormalizer.normalize(it.key) }
+
+    /** Two-word contexts tried before unigrams (Gboard-style). */
+    private val bigramSeed: Map<String, List<String>> = mapOf(
+        "ان شاء" to listOf("الله", "خير", "يسير", "يتمم"),
+        "كل سنة" to listOf("وانت طيب", "وانتي طيبة"),
+        "لا اعرف" to listOf("ممكن", "طيب"),
+        "مش عارف" to listOf("ايه", "كده", "ليه"),
+        "عايز ا" to listOf("اعرف", "اشوف", "اساعدك"),
+        "محتاج ا" to listOf("اعرف", "اساعد", "اسألك"),
+        "هنبعت" to listOf("لك", "الصور", "الملف"),
+        "how are" to listOf("you", "you doing", "you today"),
+        "how do" to listOf("you", "i", "we"),
+        "thank you" to listOf("so much", "very much", "for"),
+        "are you" to listOf("sure", "ok", "coming", "there"),
+        "i will" to listOf("be", "check", "send", "call"),
+        "i am" to listOf("not", "going", "here", "fine"),
+        "let me" to listOf("know", "check", "see", "help"),
+        "can you" to listOf("please", "help", "send", "check"),
+        "do you" to listOf("have", "know", "want", "like"),
+        "i want" to listOf("to", "a", "the", "you"),
+        "see you" to listOf("soon", "later", "tomorrow", "there"),
+        "good morning" to listOf("everyone", "friend", "team")
+    ).mapKeys { KeyboardTextNormalizer.normalize(it.key) }
+
+    private fun nextWordsFor(isArabic: Boolean, key: String): List<String> {
+        val curated = if (isArabic) arabicNextWords else englishNextWords
+        val seeded = if (isArabic) arabicNextSeed else englishNextSeed
+        return ((curated[key] ?: emptyList()) + (seeded[key] ?: emptyList()) +
+            (bigramSeed[key] ?: emptyList())).distinct()
+    }
+
+    /** First-letter buckets so typo correction scans hundreds, not 50k. */
+    private val arabicByFirst: Map<Char, List<String>> by lazy {
+        arabicWords.groupBy { KeyboardTextNormalizer.normalize(it).firstOrNull() ?: ' ' }
+    }
+    private val englishByFirst: Map<Char, List<String>> by lazy {
+        englishWords.groupBy { KeyboardTextNormalizer.normalize(it).firstOrNull() ?: ' ' }
+    }
+
     fun suggest(
         textBeforeCursor: String,
         isArabic: Boolean,
@@ -300,10 +503,19 @@ object SmartSuggestionEngine {
 
         // A trailing separator means the user finished the previous word:
         // show next-word predictions and insert them without deleting that word.
+        // Two-word context first ("ان شاء" → الله), then unigram — Gboard's
+        // ordering — with curated entries always ahead of seeded ones.
         if (isAfterSpace) {
-            val next = if (isArabic) arabicNextWords[normalizedLastWord]
-                else englishNextWords[normalizedLastWord]
-            return next.orEmpty().take(3).map { KeyboardSuggestion(it, 0) }
+            val beforeLast = trimmed.dropLast(lastWord.length).trimEnd()
+            val prevNorm = KeyboardTextNormalizer.normalize(
+                Regex("""[\p{L}\p{N}._%+'@-]+$""").find(beforeLast)?.value ?: ""
+            )
+            val next = (if (prevNorm.isNotEmpty()) {
+                nextWordsFor(isArabic, "$prevNorm $normalizedLastWord")
+            } else emptyList())
+                .ifEmpty { nextWordsFor(isArabic, normalizedLastWord) }
+                .take(3)
+            return next.map { KeyboardSuggestion(it, 0) }
         }
 
         val suffix = Regex("[\\p{L}]+(?:\\s+[\\p{L}]+)?$").find(trimmed)?.value ?: lastWord
@@ -324,13 +536,49 @@ object SmartSuggestionEngine {
         // bundled fallback. A stale/partial provider response must never blank
         // suggestions that the offline lexicon can still provide.
         val fallbackWords = if (isArabic) arabicWords else englishWords
-        return (dictionaryCandidates.asSequence() + fallbackWords.asSequence())
+        val completions = (dictionaryCandidates.asSequence() + fallbackWords.asSequence())
             .filter { KeyboardTextNormalizer.normalize(it).startsWith(normalizedLastWord) && KeyboardTextNormalizer.normalize(it) != normalizedLastWord }
             .distinctBy { KeyboardTextNormalizer.normalize(it) }
             .take(3)
             .map { KeyboardSuggestion(it, lastWord.length) }
             .toList()
-            .let { mergeEmoji(it, lastWord, isArabic) }
+
+        val result = mutableListOf<KeyboardSuggestion>()
+        // Gboard leads the strip with the correction when the typed word is a
+        // clear typo of exactly one dictionary word (AutocorrectEngine rules).
+        if (completions.size < 3 && normalizedLastWord.length >= 3) {
+            val firstChar = normalizedLastWord.firstOrNull()
+            val pool = ((if (isArabic) arabicByFirst else englishByFirst)[firstChar].orEmpty())
+                .asSequence()
+                .filter {
+                    val n = KeyboardTextNormalizer.normalize(it)
+                    kotlin.math.abs(n.length - normalizedLastWord.length) <= 2
+                }
+                .take(600) + dictionaryCandidates
+            AutocorrectEngine.correction(lastWord, pool.toList(), isArabic)?.let { fixed ->
+                if (KeyboardTextNormalizer.normalize(fixed) != normalizedLastWord) {
+                    result.add(KeyboardSuggestion(fixed, lastWord.length))
+                }
+            }
+        }
+        result.addAll(completions)
+        // Short row? Pad with the next word after the PRECEDING word — the
+        // same context Gboard uses — so all three chips stay useful.
+        if (result.size < 3) {
+            val beforeLast = trimmed.dropLast(lastWord.length).trimEnd()
+            val prevNorm = KeyboardTextNormalizer.normalize(
+                Regex("""[\p{L}\p{N}._%+'@-]+$""").find(beforeLast)?.value ?: ""
+            )
+            if (prevNorm.isNotEmpty()) {
+                val used = result.map { it.text }.toMutableSet()
+                nextWordsFor(isArabic, prevNorm).forEach { next ->
+                    if (result.size < 3 && used.add(next)) {
+                        result.add(KeyboardSuggestion(next, 0))
+                    }
+                }
+            }
+        }
+        return mergeEmoji(result, lastWord, isArabic)
     }
 
 }

@@ -993,10 +993,22 @@ class LiquidGlassImeService : InputMethodService() {
         if (suggestions == lastRenderedSuggestions) return
         lastRenderedSuggestions = suggestions
         suggestionContainer?.visibility = if (suggestions.isEmpty()) View.GONE else View.VISIBLE
+        // Gboard styling: the main candidate (first word suggestion, or the
+        // first next-word after a space) is bold and a step larger; the
+        // clipboard chip and weaker alternates stay regular weight.
+        val mainIndex = suggestions.indexOfFirst { it.replaceLength > 0 }
+            .let { if (it >= 0) it else if (suggestions.isNotEmpty()) 0 else -1 }
         suggestionViews.forEachIndexed { index, chip ->
             val suggestion = suggestions.getOrNull(index)
             chip.text = suggestion?.text.orEmpty()
             chip.visibility = if (suggestion == null) View.GONE else View.VISIBLE
+            if (index == mainIndex) {
+                chip.typeface = android.graphics.Typeface.DEFAULT_BOLD
+                chip.textSize = 13.5f
+            } else {
+                chip.typeface = android.graphics.Typeface.DEFAULT
+                chip.textSize = 12f
+            }
             chip.setOnClickListener {
                 val selected = suggestions.getOrNull(index) ?: return@setOnClickListener
                 val translationEditor = translationInputField?.takeIf { isTranslationPanelVisible }
