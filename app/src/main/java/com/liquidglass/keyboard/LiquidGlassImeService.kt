@@ -124,6 +124,9 @@ class LiquidGlassImeService : InputMethodService() {
         // Adaptive labels: resume cross-layer colour sampling on the live
         // keyboard (stopped when the input view finished last time).
         inputRootRef?.get()?.let { HonorGlassBridge.resume(it) }
+        // Screenshot → clipboard (opt-in from settings): watch the gallery's
+        // Screenshots folder and import each new capture into the panel.
+        maybeObserveScreenshots()
         if (!clipboardListenerRegistered) {
             clipboardManager.addPrimaryClipChangedListener(clipboardChangeListener)
             clipboardListenerRegistered = true
@@ -246,7 +249,12 @@ class LiquidGlassImeService : InputMethodService() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
             setPadding(dp(6), dp(6), dp(6), dp(8))
-            background = glassKeyboardSurface()
+            // Honor liquid glass: the HnLiquidGlassMaterial on this root IS
+            // the surface (real backdrop refraction through layerBackdrop) —
+            // keep the window clear so the material shows instead of being
+            // painted over by flat glass (user feedback: "no liquid glass").
+            background = if (HonorGlassBridge.isAvailable()) ColorDrawable(Color.TRANSPARENT)
+            else glassKeyboardSurface()
             elevation = dp(8).toFloat()
         }
 
@@ -627,6 +635,10 @@ class LiquidGlassImeService : InputMethodService() {
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(dp(4), 0, dp(4), 0)
             layoutDirection = View.LAYOUT_DIRECTION_LTR
+            // FIRST_STRONG would read ؟ (Arabic question mark) as the
+            // paragraph's RTL signal and MIRROR the whole label — the exact
+            // "؟١٢٣ looks flipped" bug. Force an LTR paragraph like Gboard.
+            textDirection = View.TEXT_DIRECTION_LTR
         }
         symbolsButton.setOnLongClickListener {
             if (isSymbolsLayout) { isSymbolsSecondPage = !isSymbolsSecondPage; setInputView(onCreateInputView()) }
@@ -927,22 +939,33 @@ class LiquidGlassImeService : InputMethodService() {
             wordHasLatin && !wordHasArabic -> false
             else -> currentLanguage.isArabic
         }
+        // Gboard strip rules (user feedback: "typing Arabic, it suggests
+        // French/English"): predictions follow the word being typed, and the
+        // cursor sitting AFTER foreign text (empty prefix, foreign context)
+        // must never leak that foreign context into this keyboard — only the
+        // clipboard chip may show in that state.
+        val lastWord = before.trim().split(Regex("\\s+")).lastOrNull().orEmpty()
+        val lastWordLatin = lastWord.any { it in 'a'..'z' || it in 'A'..'Z' }
+        val lastWordArabic = lastWord.any { it in '؀'..'ۿ' }
+        val contextForeign = prefix.isEmpty() &&
+            ((currentLanguage.isArabic && lastWordLatin) || (!currentLanguage.isArabic && lastWordArabic))
         val personalCandidates = if (prefix.isNotEmpty()) {
             PersonalLexiconStore.completions(this, prefix)
         } else emptyList()
-        val immediate = SmartSuggestionEngine.suggest(before, isArabic, personalCandidates)
-        if (immediate.isNotEmpty()) {
-            renderSuggestions(immediate)
-        } else {
-            // Gboard shows the latest clipboard snippet as a fallback chip when
-            // nothing else matches (user feedback 2026-12-23: "copied content
-            // doesn't show up in the keyboard").
-            renderSuggestions(clipboardFallbackSuggestion(before))
-        }
+        val immediate = if (contextForeign) emptyList()
+        else SmartSuggestionEngine.suggest(before, isArabic, personalCandidates)
+        // The clipboard chip is ALWAYS the first slot (Gboard): copied text
+        // surfaces in the strip even while word suggestions exist — it used
+        // to appear only when nothing else matched, i.e. never.
+        val clipChip = clipboardFallbackSuggestion(before).firstOrNull()
+        val mergedStrip = (listOfNotNull(clipChip) + immediate)
+            .distinctBy { it.text }
+            .take(suggestionViews.size.coerceAtLeast(1))
+        renderSuggestions(mergedStrip)
 
         // Dictionary indexing remains off the IME main thread. Personal
         // completions are prepended so frequently used user terms rank first.
-        if (prefix.isNotEmpty() && before.lastOrNull()?.isWhitespace() != true) {
+        if (!contextForeign && prefix.isNotEmpty() && before.lastOrNull()?.isWhitespace() != true) {
             KeyboardDictionary.completionsAsync(this, prefix, isArabic) { candidates ->
                 if (requestId != suggestionRequestId) return@completionsAsync
                 val latest = if (isTranslationPanelVisible) {
@@ -1405,6 +1428,7 @@ class LiquidGlassImeService : InputMethodService() {
                     clearLiveComposition()
                     if (source) {
                         translationSourceLanguage = code
+                        KeyboardPrefs.setTranslationSource(this@LiquidGlassImeService, code)
                     } else {
                         translationTargetLanguage = code
                         KeyboardPrefs.setTranslationTarget(this@LiquidGlassImeService, code)
@@ -1472,6 +1496,7 @@ class LiquidGlassImeService : InputMethodService() {
                 if (oldTarget == "en") "ar" else "en"
             } else oldSource
             KeyboardPrefs.setTranslationTarget(this, translationTargetLanguage)
+            KeyboardPrefs.setTranslationSource(this, translationSourceLanguage)
             setInputView(onCreateInputView())
         }, LinearLayout.LayoutParams(dp(38), dp(34)))
         languageRow.addView(languageButton(translationLanguageLabel(translationTargetLanguage)) {
@@ -1506,7 +1531,7 @@ class LiquidGlassImeService : InputMethodService() {
                 statusLabel.text = "إعادة المحاولة"
                 statusLabel.setTextColor(getColor(R.color.mozera_accent_soft))
                 val source = resolveTranslationSource(text)
-                liveTranslationController?.retry(text, source, translationTargetLanguage)
+                liveTranslationController?.retry(text, source, resolveTranslationTarget(text))
                     ?: requestLiveTranslation(text)
             }
         }
@@ -1585,9 +1610,26 @@ class LiquidGlassImeService : InputMethodService() {
         if (isPasswordField() || !KeyboardPrefs.isTranslationEnabled(this)) return
         val connection = translationInputConnection ?: currentInputConnection ?: return
         translationInputConnection = connection
-        // Keep a safe source-text fallback in the chat field while the
-        // translation is pending or its language model is still downloading.
-        runCatching { connection.setComposingText(source, 1) }
+        val resolvedSource = resolveTranslationSource(source)
+        val resolvedTarget = resolveTranslationTarget(source)
+        // Gboard pass-through: translating into the same language is identity,
+        // not an error — no red dot, no model call, no flicker.
+        if (resolvedTarget == resolvedSource || resolvedTarget == "auto") {
+            runCatching { connection.setComposingText(source, 1) }
+            translationStatusView?.apply {
+                text = "●"
+                setTextColor(getColor(R.color.mozera_status_success))
+                contentDescription = "الترجمة تعمل"
+            }
+            translationStatusLabel?.apply {
+                text = ""
+                visibility = View.GONE
+            }
+            return
+        }
+        // Gboard-style: the chat field only ever shows the TRANSLATED text —
+        // never flash the source in and out while the engine is thinking
+        // (that was the stutter: source → translation → source on every key).
         val controller = liveTranslationController ?: LiveTranslationController(
             this,
             onResult = { translated ->
@@ -1644,7 +1686,7 @@ class LiquidGlassImeService : InputMethodService() {
                 }
             }
         ).also { liveTranslationController = it }
-        controller.request(source, resolveTranslationSource(source), resolveTranslationTarget(source))
+        controller.request(source, resolvedSource, resolvedTarget)
     }
 
     /**
@@ -1705,7 +1747,10 @@ class LiquidGlassImeService : InputMethodService() {
                 val selected = connection.getSelectedText(0)?.toString().orEmpty()
                 translationInputConnection = connection
                 translationDraft = selected
-                translationSourceLanguage = "auto"
+                // Restore BOTH languages every open — the sheet's source pick
+                // used to vanish on close (user feedback: "I pick the language
+                // and it's gone when I come back").
+                translationSourceLanguage = KeyboardPrefs.getTranslationSource(this)
                 val savedTarget = KeyboardPrefs.getTranslationTarget(this)
                 translationTargetLanguage = if (savedTarget == "auto") {
                     if (currentLanguage.isArabic) "en" else "ar"
@@ -2093,6 +2138,42 @@ class LiquidGlassImeService : InputMethodService() {
                     addView(row)
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)))
             }
+        }
+
+        // Images in the panel, Gboard-style: copied pictures and imported
+        // screenshots as a real thumbnail row — tap to insert into the field.
+        val imageNames = (getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
+            .getStringSet("images", emptySet()) ?: emptySet())
+            .sortedDescending().take(8)
+        if (imageNames.isNotEmpty()) {
+            panel.addView(sectionLabel("الصور"))
+            val grid = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val imageDir = java.io.File(filesDir, "clipboard-images")
+            imageNames.forEach { name ->
+                val file = java.io.File(imageDir, name)
+                if (!file.exists()) return@forEach
+                val thumb = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    decodeSampledBitmap(file.absolutePath, dp(64), dp(64))?.let { setImageBitmap(it) }
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(10).toFloat()
+                        setStroke(dp(1), Color.argb(0x55, 0xFF, 0xFF, 0xFF))
+                    }
+                    setOnClickListener { insertClipboardImage(file) }
+                }
+                grid.addView(thumb, LinearLayout.LayoutParams(dp(64), dp(64)).apply {
+                    leftMargin = dp(4)
+                    rightMargin = dp(4)
+                })
+            }
+            panel.addView(HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                addView(grid)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(72)))
         }
 
         val snippetPrefs = getSharedPreferences("mozera_saved_snippets", MODE_PRIVATE)
@@ -2516,6 +2597,108 @@ class LiquidGlassImeService : InputMethodService() {
         }.getOrNull()
     }
 
+    private var screenshotObserver: android.database.ContentObserver? = null
+
+    private fun hasScreenshotPermission(): Boolean {
+        val perm = if (android.os.Build.VERSION.SDK_INT >= 33)
+            android.Manifest.permission.READ_MEDIA_IMAGES
+        else android.Manifest.permission.READ_EXTERNAL_STORAGE
+        return checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun maybeObserveScreenshots() {
+        if (!KeyboardPrefs.isScreenshotImportEnabled(this) || !hasScreenshotPermission()) {
+            screenshotObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
+            screenshotObserver = null
+            return
+        }
+        if (screenshotObserver != null) return
+        val observer = object : android.database.ContentObserver(handler) {
+            override fun onChange(selfChange: Boolean) {
+                importLatestScreenshot()
+            }
+        }
+        runCatching {
+            contentResolver.registerContentObserver(
+                android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, observer
+            )
+        }
+        screenshotObserver = observer
+        importLatestScreenshot()
+    }
+
+    private fun importLatestScreenshot() {
+        if (!KeyboardPrefs.isScreenshotImportEnabled(this) || !hasScreenshotPermission()) return
+        try {
+            val clipPrefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
+            val lastImported = clipPrefs.getLong("last_screenshot_import", 0L)
+            val uri = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val projection = arrayOf(
+                android.provider.MediaStore.Images.Media._ID,
+                android.provider.MediaStore.Images.Media.DATE_ADDED,
+                android.provider.MediaStore.MediaColumns.DATA
+            )
+            val selection = "${android.provider.MediaStore.MediaColumns.DATA} LIKE ? OR " +
+                "${android.provider.MediaStore.MediaColumns.DATA} LIKE ?"
+            val args = arrayOf("%Screenshot%", "%screenshot%")
+            val sort = "${android.provider.MediaStore.Images.Media.DATE_ADDED} DESC"
+            contentResolver.query(uri, projection, selection, args, sort)?.use { cursor ->
+                if (!cursor.moveToFirst()) return
+                val dateIndex = cursor.getColumnIndexOrThrow(
+                    android.provider.MediaStore.Images.Media.DATE_ADDED
+                )
+                val idIndex = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Images.Media._ID)
+                val dateAdded = cursor.getLong(dateIndex) * 1000L
+                if (dateAdded <= lastImported) return
+                val id = cursor.getLong(idIndex)
+                val imageUri = android.content.ContentUris.withAppendedId(uri, id)
+                if (saveClipboardImage(imageUri, showFeedback = false, forceImport = true)) {
+                    clipPrefs.edit().putLong("last_screenshot_import", dateAdded).apply()
+                }
+            }
+        } catch (t: Throwable) { /* gallery unreadable: keep keyboard alive */ }
+    }
+
+    /** Downsampled thumbnail loader for the clipboard image row. */
+    private fun decodeSampledBitmap(path: String, reqW: Int, reqH: Int): android.graphics.Bitmap? = try {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= reqW && bounds.outHeight / (sample * 2) >= reqH) {
+            sample *= 2
+        }
+        android.graphics.BitmapFactory.decodeFile(
+            path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        )
+    } catch (t: Throwable) { null }
+
+    /** Insert a stored clipboard image into the focused field (FileProvider URI + commitContent). */
+    private fun insertClipboardImage(file: java.io.File) {
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                this, "$packageName.fileprovider", file
+            )
+            val mime = android.webkit.MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(file.extension.lowercase()) ?: "image/*"
+            val info = android.view.inputmethod.InputContentInfo(
+                uri, android.content.ClipDescription("image", arrayOf(mime)), null
+            )
+            val flags = android.view.inputmethod.InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION
+            val inserted = currentInputConnection?.commitContent(info, flags, null) == true
+            if (!inserted) {
+                android.widget.Toast.makeText(
+                    this, "التطبيق لا يدعم إدراج الصور مباشرة.",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        } catch (t: Throwable) {
+            android.widget.Toast.makeText(
+                this, "تعذر إدراج الصورة.",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     private fun saveClipboardImage(source: Uri, showFeedback: Boolean = true, forceImport: Boolean = false): Boolean {
         var destination: File? = null
         return try {
@@ -2684,7 +2867,12 @@ class LiquidGlassImeService : InputMethodService() {
             minWidth = 0
             minHeight = 0
             setPadding(0, 0, 0, 0)
-            background = glassKeyStateDrawable(utility)
+            // Honor glass: the key cap is CLEAR so the HnLiquidGlassMaterial
+            // lens (refraction + lift mask) is what you see — painted glass
+            // was hiding the material entirely (user feedback: "that has
+            // nothing to do with Honor's liquid glass").
+            background = if (HonorGlassBridge.isAvailable()) clearGlassKeyDrawable(utility)
+            else glassKeyStateDrawable(utility)
             elevation = dp(1).toFloat()
             isClickable = true
             isFocusable = true
@@ -2823,6 +3011,42 @@ class LiquidGlassImeService : InputMethodService() {
         }
     }
 
+    /**
+     * Place an anchored popup directly above its key using SCREEN coordinates
+     * and the LOCALE direction. The window gravity is mirrored by the locale,
+     * and rootView.layoutDirection can disagree with it — that mismatch (plus
+     * width=0 before the first layout) put the long-press popup on the far
+     * opposite side (user feedback: "press د on the right, popup shows far
+     * left, in Arabic and English alike").
+     */
+    private fun showAnchoredPopup(anchor: View, popup: PopupWindow, popupWidth: Int, popupHeight: Int) {
+        val parent = anchor.rootView
+        val screen = IntArray(2)
+        anchor.getLocationOnScreen(screen)
+        val decor = IntArray(2)
+        parent.getLocationOnScreen(decor)
+        val relX = screen[0] - decor[0]
+        val relY = screen[1] - decor[1]
+        val parentWidth = parent.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val parentHeight = parent.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val (x, y) = KeyboardLayoutPolicy.popupPosition(
+            anchorLeft = relX,
+            anchorTop = relY,
+            anchorWidth = anchor.width,
+            anchorHeight = anchor.height,
+            popupWidth = popupWidth,
+            popupHeight = popupHeight,
+            parentWidth = parentWidth,
+            parentHeight = parentHeight,
+            margin = dp(KeyboardLayoutPolicy.POPUP_MARGIN_DP),
+            gap = dp(KeyboardLayoutPolicy.POPUP_GAP_DP)
+        )
+        val rtl = resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        val xFinal = if (rtl) parentWidth - x - popupWidth else x
+        val gravity = if (rtl) Gravity.TOP or Gravity.RIGHT else Gravity.TOP or Gravity.LEFT
+        popup.showAtLocation(parent, gravity, xFinal, y)
+    }
+
     private var keyPreviewPopup: PopupWindow? = null
 
     /**
@@ -2855,20 +3079,6 @@ class LiquidGlassImeService : InputMethodService() {
         val popupWidth = chip.measuredWidth.coerceAtLeast(dp(44))
         val popupHeight = chip.measuredHeight.coerceAtLeast(dp(44))
         val parent = anchor.rootView
-        val location = IntArray(2)
-        anchor.getLocationInWindow(location)
-        val (x, y) = KeyboardLayoutPolicy.popupPosition(
-            anchorLeft = location[0],
-            anchorTop = location[1],
-            anchorWidth = anchor.width,
-            anchorHeight = anchor.height,
-            popupWidth = popupWidth,
-            popupHeight = popupHeight,
-            parentWidth = parent.width,
-            parentHeight = parent.height,
-            margin = dp(KeyboardLayoutPolicy.POPUP_MARGIN_DP),
-            gap = dp(KeyboardLayoutPolicy.POPUP_GAP_DP)
-        )
         val popup = PopupWindow(chip, popupWidth, popupHeight, false).apply {
             isTouchable = false
             isOutsideTouchable = false
@@ -2876,10 +3086,7 @@ class LiquidGlassImeService : InputMethodService() {
             elevation = dp(14).toFloat()
             isClippingEnabled = true
         }
-        val windowIsRtl = parent.layoutDirection == View.LAYOUT_DIRECTION_RTL
-        val xFinal = if (windowIsRtl) parent.width - x - popupWidth else x
-        val gravity = if (windowIsRtl) Gravity.TOP or Gravity.RIGHT else Gravity.TOP or Gravity.LEFT
-        popup.showAtLocation(parent, gravity, xFinal, y)
+        showAnchoredPopup(anchor, popup, popupWidth, popupHeight)
         keyPreviewPopup = popup
     }
 
@@ -3027,39 +3234,15 @@ class LiquidGlassImeService : InputMethodService() {
             elevation = dp(12).toFloat()
             isClippingEnabled = true
         }
-        val location = IntArray(2)
-        anchor.getLocationInWindow(location)
-        // Placement math lives in KeyboardLayoutPolicy (repair group 2) so the
-        // anchored/in-bounds contract is unit-tested without a device.
-        val (x, y) = KeyboardLayoutPolicy.popupPosition(
-            anchorLeft = location[0],
-            anchorTop = location[1],
-            anchorWidth = anchor.width,
-            anchorHeight = anchor.height,
-            popupWidth = popupWidth,
-            popupHeight = popupHeight,
-            parentWidth = parent.width,
-            parentHeight = parent.height,
-            margin = dp(KeyboardLayoutPolicy.POPUP_MARGIN_DP),
-            gap = dp(KeyboardLayoutPolicy.POPUP_GAP_DP)
-        )
         // Force LTR on the popup content: an RTL window would otherwise flip
         // the strip's internal layout (user feedback 2026-12-23).
-        choiceScroll.layoutDirection = View.LAYOUT_DIRECTION_RTL
         choiceScroll.layoutDirection = View.LAYOUT_DIRECTION_LTR
         if (!KeyboardPrefs.isReducedMotionEnabled(this)) {
             // reduced_motion pref gates the popup fade (dead-option wiring).
             choiceScroll.alpha = 0f
             choiceScroll.animate().alpha(1f).setDuration(130).start()
         }
-        // Gravity must mirror with the window direction: Gravity.LEFT inside
-        // an RTL window is read as RIGHT, which shifted the popup onto the
-        // wrong keys ("press right, popup shows left" — user feedback
-        // 2026-12-23). Mirror the x coordinate when the window is RTL.
-        val windowIsRtl = parent.layoutDirection == View.LAYOUT_DIRECTION_RTL
-        val xFinal = if (windowIsRtl) parent.width - x - popupWidth else x
-        val gravity = if (windowIsRtl) Gravity.TOP or Gravity.RIGHT else Gravity.TOP or Gravity.LEFT
-        popup.showAtLocation(parent, gravity, xFinal, y)
+        showAnchoredPopup(anchor, popup, popupWidth, popupHeight)
         return KeyAlternativesPopup(popup, choiceScroll, optionViews) { selected ->
             commitKeyboardText(selected)
             vibrateKey()
@@ -3212,6 +3395,24 @@ class LiquidGlassImeService : InputMethodService() {
 
     private fun glassKeyStateDrawable(utility: Boolean): android.graphics.drawable.StateListDrawable =
         GlassMaterial.keyStateDrawable(this, utility, keyCornerRadiusDp(utility))
+
+    /** Clear key cap used while Honor's liquid-glass material carries the look. */
+    private fun clearGlassKeyDrawable(utility: Boolean): android.graphics.drawable.StateListDrawable =
+        android.graphics.drawable.StateListDrawable().apply {
+            val radius = dp(keyCornerRadiusDp(utility)).toFloat()
+            val normal = GradientDrawable().apply {
+                cornerRadius = radius
+                setColor(Color.argb(if (utility) 0x16 else 0x0c, 0xFF, 0xFF, 0xFF))
+                setStroke(dp(1), Color.argb(0x2b, 0xFF, 0xFF, 0xFF))
+            }
+            val pressed = GradientDrawable().apply {
+                cornerRadius = radius
+                setColor(Color.argb(0x33, 0xFF, 0xFF, 0xFF))
+                setStroke(dp(1), Color.argb(0x66, 0xFF, 0xFF, 0xFF))
+            }
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(), normal)
+        }
 
     private fun keyCornerRadiusDp(utility: Boolean): Int {
         val style = KeyboardPrefs.getKeyboardStyle(this)

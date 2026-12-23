@@ -339,6 +339,24 @@ class MainActivity : AppCompatActivity() {
                 android.widget.Toast.makeText(this, "فعّل الحافظة الذكية أولاً.", android.widget.Toast.LENGTH_SHORT).show()
             } else launchClipboardImagePicker()
         })
+        // Screenshots → clipboard (user request: grant the photos permission
+        // from settings once, then every capture lands in the keyboard panel).
+        tools.addView(settingSwitch("لقطات الشاشة داخل الحافظة", KeyboardPrefs.isScreenshotImportEnabled(this)) { enabled ->
+            KeyboardPrefs.setScreenshotImportEnabled(this, enabled)
+            if (enabled) {
+                val perm = if (android.os.Build.VERSION.SDK_INT >= 33)
+                    android.Manifest.permission.READ_MEDIA_IMAGES
+                else android.Manifest.permission.READ_EXTERNAL_STORAGE
+                if (checkSelfPermission(perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(arrayOf(perm), 7712)
+                    android.widget.Toast.makeText(
+                        this,
+                        "اسمح بالصور تظهر في إعدادات النظام — بعدها أي لقطة شاشة هتدخل الحافظة تلقائياً.",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        })
         root.addView(tools)
 
         val smart = section("الصوت والترجمة", "تحكم فعلي في الأدوات والنماذج المستخدمة", "✦")

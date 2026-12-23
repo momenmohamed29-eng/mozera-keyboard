@@ -28,6 +28,8 @@ object KeyboardPrefs {
     private const val KEY_SMART_CLIPBOARD = "smart_clipboard_enabled"
     private const val KEY_TRANSLATION_ENABLED = "translation_enabled"
     private const val KEY_TRANSLATION_TARGET = "translation_target"
+    private const val KEY_TRANSLATION_SOURCE = "translation_source"
+    private const val KEY_CLIPBOARD_SCREENSHOTS = "clipboard_screenshots"
     private const val KEY_VOICE_ENABLED = "voice_enabled"
     private const val KEY_PREFERRED_REFRESH_RATE = "preferred_refresh_rate"
     private const val KEY_LONG_PRESS_DURATION_MS = "long_press_duration_ms"
@@ -249,6 +251,24 @@ object KeyboardPrefs {
     fun setTranslationTarget(context: Context, target: String) {
         val safeTarget = target.takeIf { it == "auto" || it.matches(Regex("[a-z]{2,3}")) } ?: "auto"
         prefs(context).edit().putString(KEY_TRANSLATION_TARGET, safeTarget).apply()
+    }
+
+    /** Source language ("auto" or a code) — persisted so the sheet's choice survives leaving the panel. */
+    fun getTranslationSource(context: Context): String =
+        prefs(context).getString(KEY_TRANSLATION_SOURCE, "auto")
+            ?.takeIf { it == "auto" || it.matches(Regex("[a-z]{2,3}")) } ?: "auto"
+
+    fun setTranslationSource(context: Context, source: String) {
+        val safeSource = source.takeIf { it == "auto" || it.matches(Regex("[a-z]{2,3}")) } ?: "auto"
+        prefs(context).edit().putString(KEY_TRANSLATION_SOURCE, safeSource).apply()
+    }
+
+    /** Screenshots auto-imported into the smart clipboard (needs the photos permission). */
+    fun isScreenshotImportEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_CLIPBOARD_SCREENSHOTS, false)
+
+    fun setScreenshotImportEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_CLIPBOARD_SCREENSHOTS, enabled).apply()
     }
 
     fun isAutomaticLanguageDetectionEnabled(context: Context): Boolean =
