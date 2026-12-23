@@ -1316,7 +1316,7 @@ class LiquidGlassImeService : InputMethodService() {
             setText(translationDraft)
             setTextColor(getColor(R.color.mozera_text_primary))
             setHintTextColor(getColor(R.color.mozera_text_secondary))
-            hint = "اكتب… والترجمة تدخل المحادثة مباشرة"
+            hint = "اكتب ثم اضغط ترجمة (يدويًا)"
             textSize = 13f
             minLines = 1
             maxLines = 1
@@ -1332,6 +1332,23 @@ class LiquidGlassImeService : InputMethodService() {
         }
         translationInputField = editor
         inputRow.addView(editor, LinearLayout.LayoutParams(0, dp(40), 1f))
+        // Manual-only translation (user feedback 2026-12-23): the panel
+        // translates when the button is pressed, never automatically while
+        // typing.
+        inputRow.addView(makeActionButton("ترجمة") {
+            if (translationDraft.isNotBlank()) {
+                translationErrorNotified = false
+                translationStatusView?.apply {
+                    text = "…"
+                    setTextColor(getColor(R.color.mozera_accent_soft))
+                    contentDescription = "جارٍ الترجمة"
+                }
+                requestLiveTranslation(translationDraft)
+            }
+        }.apply {
+            textSize = 12f
+            contentDescription = "ترجمة النص المكتوب"
+        }, LinearLayout.LayoutParams(dp(66), dp(40)).apply { leftMargin = dp(4) })
         panel.addView(inputRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(40)
         ).apply { topMargin = dp(3) })
@@ -1341,18 +1358,17 @@ class LiquidGlassImeService : InputMethodService() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 translationDraft = s?.toString().orEmpty()
                 translationStatusView?.apply {
-                    text = if (translationDraft.isBlank()) "●" else "…"
-                    setTextColor(if (translationDraft.isBlank()) getColor(R.color.mozera_text_secondary) else getColor(R.color.mozera_accent_soft))
-                    contentDescription = if (translationDraft.isBlank()) "جاهزة" else "جارٍ الترجمة"
+                    // Manual-only: typing marks the panel ready; pressing the
+                    // translate button runs the request.
+                    text = "●"
+                    setTextColor(getColor(R.color.mozera_text_secondary))
+                    contentDescription = if (translationDraft.isBlank()) "جاهزة" else "اضغط ترجمة"
                 }
-                requestLiveTranslation(translationDraft)
                 updateSmartSuggestions()
             }
             override fun afterTextChanged(s: Editable?) = Unit
         })
-        editor.post {
-            if (translationDraft.isNotBlank()) requestLiveTranslation(translationDraft)
-        }
+        // Manual-only: reopening the panel never auto-translates the draft.
         return panel
     }
 
