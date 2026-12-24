@@ -89,34 +89,62 @@ object ClipboardPasteVerificationPolicy {
      * InputConnection cannot be rolled back, so this only classifies the
      * state; it never suggests a compensating delete or re-insert.
      *
-     * @param beforeCursor text before the cursor captured BEFORE any edit.
+     * Comparison rules:
+     * - `beforeCursor == null` (first read unavailable) or
+     *   `observedBeforeCursor == null` (second read unavailable) => UNKNOWN.
+     * - A successful read of an empty field is `""` (not null).
+     * - When the first read hit the read limit (`beforeWindowFull`), the
+     *   second, larger read may contain older text before `beforeCursor`.
+     *   The comparison is then anchored on suffixes, not `startsWith`.
+     * - NOTHING_INSERTED is returned only when the post-failure text proves
+     *   the field still ends with the pre-paste text and shows no trace of
+     *   the inserted payload. Any ambiguity is UNKNOWN, which blocks retry.
+     *
+     * @param beforeCursor text before the cursor captured BEFORE any edit,
+     * or null when the editor did not return it.
+     * @param beforeWindowFull true when the first read reached its size limit
+     * (older text may exist before `beforeCursor`).
      * @param insertedText the text the paste tried to insert.
      * @param observedBeforeCursor text read back after the failure, or null.
      */
     fun insertionState(
-        beforeCursor: String,
+        beforeCursor: String?,
+        beforeWindowFull: Boolean,
         insertedText: String,
         observedBeforeCursor: String?
     ): PasteInsertionState {
-        if (insertedText.isEmpty()) return PasteInsertionState.UNKNOWN
-        if (observedBeforeCursor == null || observedBeforeCursor.isEmpty()) {
-            // Editor hides surrounding text: cannot prove nothing landed.
+        if (beforeCursor == null || insertedText.isEmpty()) {
             return PasteInsertionState.UNKNOWN
         }
-        if (observedBeforeCursor == beforeCursor) {
-            return PasteInsertionState.NOTHING_INSERTED
+        if (observedBeforeCursor == null) return PasteInsertionState.UNKNOWN
+        val full = beforeCursor + insertedText
+        val fullWithSpace = "$full "
+        // Suffix matching stops a false PARTIAL when the payload itself ends
+        // with the pre-paste window text.
+        if (observedBeforeCursor.endsWith(fullWithSpace) || observedBeforeCursor.endsWith(full)) {
+            return PasteInsertionState.FULL_INSERTED
         }
-        if (!observedBeforeCursor.startsWith(beforeCursor)) {
-            return PasteInsertionState.UNKNOWN
+        for (len in insertedText.length - 1 downTo 1) {
+            val prefix = insertedText.substring(0, len)
+            val expectedSuffix = beforeCursor + prefix
+            if (observedBeforeCursor.endsWith(expectedSuffix)) {
+                return if (beforeWindowFull || observedBeforeCursor.length == expectedSuffix.length) {
+                    PasteInsertionState.PARTIAL_INSERTED
+                } else PasteInsertionState.UNKNOWN
+            }
         }
-        val remainder = observedBeforeCursor.substring(beforeCursor.length)
-        return when {
-            remainder == insertedText || remainder == "$insertedText " ->
-                PasteInsertionState.FULL_INSERTED
-            remainder.isNotEmpty() && insertedText.startsWith(remainder) ->
-                PasteInsertionState.PARTIAL_INSERTED
-            else -> PasteInsertionState.UNKNOWN
+        if (beforeWindowFull) {
+            // Older text may sit before the pre-paste window; only the tail
+            // can be compared. Equal tail with no payload trace = nothing.
+            return if (observedBeforeCursor.length >= beforeCursor.length &&
+                observedBeforeCursor.endsWith(beforeCursor)
+            ) PasteInsertionState.NOTHING_INSERTED else PasteInsertionState.UNKNOWN
         }
+        // First read did NOT hit the limit, so it is the whole prefix before
+        // the cursor. Anything else means the editor changed unexpectedly.
+        return if (observedBeforeCursor == beforeCursor) {
+            PasteInsertionState.NOTHING_INSERTED
+        } else PasteInsertionState.UNKNOWN
     }
 
     /**

@@ -1383,6 +1383,9 @@ class LiquidGlassImeService : InputMethodService() {
      * `contains` search; editors that cannot expose surrounding text are
      * reported UNVERIFIABLE by the pure policy.
      */
+    /** Pre-paste read window; reaching it means older text may exist. */
+    private val beforeReadWindow = 200
+
     private fun evaluateClipboardPaste(
         connection: InputConnection,
         beforeCursor: String,
@@ -1520,9 +1523,14 @@ class LiquidGlassImeService : InputMethodService() {
                     // User bug C: tapping a suggestion inserts it and exactly
                     // one trailing space (no duplicates, no space after
                     // clipboard snippets, emoji or terminal punctuation).
-                    val before = runCatching {
-                        connection.getTextBeforeCursor(200, 0)?.toString().orEmpty()
-                    }.getOrDefault("")
+                    // Keep null (read unavailable) separate from "" (a
+                    // successfully read empty field); insertionState needs it.
+                    val beforeRead = runCatching {
+                        connection.getTextBeforeCursor(beforeReadWindow, 0)?.toString()
+                    }.getOrNull()
+                    val before = beforeRead.orEmpty()
+                    val beforeWindowFull = beforeRead != null &&
+                        beforeRead.length >= beforeReadWindow
                     val after = runCatching {
                         connection.getTextAfterCursor(60, 0)?.toString().orEmpty()
                     }.getOrDefault("")
@@ -1577,7 +1585,8 @@ class LiquidGlassImeService : InputMethodService() {
                                 )?.toString()
                             }.getOrNull()
                             val state = ClipboardPasteVerificationPolicy.insertionState(
-                                beforeCursor = before,
+                                beforeCursor = beforeRead,
+                                beforeWindowFull = beforeWindowFull,
                                 insertedText = plan.textToCommit,
                                 observedBeforeCursor = observed
                             )

@@ -16,8 +16,16 @@ know how the target app handles edits, undo stacks, spans or composing text.
 2. **The clipboard chip is never consumed** when any required edit returns
    `false`, even if the surrounding text is `UNVERIFIABLE`.
 3. **After a failure, the service only READS the editor** (no delete, no
-   re-insert) and classifies the cursor state:
-   - `NOTHING_INSERTED` — field equals the pre-paste text → a retry is safe.
+   re-insert) and classifies the cursor state. Reading rules:
+   - `getTextBeforeCursor(200, 0)` returns only the last 200 characters. When
+     it reaches 200, older text may exist before the window, so the second,
+     larger read is compared by suffix (`endsWith`), never by `startsWith`.
+   - A successful read of an empty field (`""`) is kept separate from an
+     unavailable read (`null`). Retry is allowed only when both reads
+     succeeded and prove nothing was inserted; a payload that ends with the
+     window text is still classified FULL, not NOTHING.
+   - `NOTHING_INSERTED` — the post-failure text still ends with the pre-paste
+     read and shows no trace of the payload → a retry is safe.
    - `PARTIAL_INSERTED` — only a prefix of the payload is after the cursor →
      a full retry would duplicate text; the chip key is blocked for this
      process and the user is asked to check the field and copy again.

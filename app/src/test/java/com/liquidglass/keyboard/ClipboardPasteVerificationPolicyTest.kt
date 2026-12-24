@@ -173,19 +173,31 @@ class ClipboardPasteVerificationPolicyTest {
 
     // ---- Partial failure states (review fix: no rollback in InputConnection) ----
 
+    private fun state(
+        before: String?,
+        windowFull: Boolean = false,
+        inserted: String,
+        observed: String?
+    ) = ClipboardPasteVerificationPolicy.insertionState(
+        beforeCursor = before,
+        beforeWindowFull = windowFull,
+        insertedText = inserted,
+        observedBeforeCursor = observed
+    )
+
     @Test
     fun unchangedEditorMeansNothingWasInsertedAndRetryIsAllowed() {
-        val state = ClipboardPasteVerificationPolicy.insertionState("say ", "hello world", "say ")
-        assertEquals(PasteInsertionState.NOTHING_INSERTED, state)
-        assertTrue(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(state))
+        val result = state("say ", inserted = "hello world", observed = "say ")
+        assertEquals(PasteInsertionState.NOTHING_INSERTED, result)
+        assertTrue(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(result))
     }
 
     @Test
     fun someInsertedCharactersMeanPartialStateAndBlockFullRetry() {
         // commitText returned false after inserting only part of the payload.
-        val state = ClipboardPasteVerificationPolicy.insertionState("say ", "hello world", "say hello ")
-        assertEquals(PasteInsertionState.PARTIAL_INSERTED, state)
-        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(state))
+        val result = state("say ", inserted = "hello world", observed = "say hello ")
+        assertEquals(PasteInsertionState.PARTIAL_INSERTED, result)
+        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(result))
         // Deleting or re-pasting here would duplicate or remove user text.
     }
 
@@ -193,27 +205,27 @@ class ClipboardPasteVerificationPolicyTest {
     fun fullTextWithoutSpaceMeansFullInsertedAndBlocksSpaceRetry() {
         // Word inserted, trailing space failed: retrying the chip would
         // re-insert or delete the word, so the retry is blocked.
-        val state = ClipboardPasteVerificationPolicy.insertionState("say ", "hello", "say hello")
-        assertEquals(PasteInsertionState.FULL_INSERTED, state)
-        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(state))
+        val result = state("say ", inserted = "hello", observed = "say hello")
+        assertEquals(PasteInsertionState.FULL_INSERTED, result)
+        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(result))
         // Space already present is also FULL, not a partial state.
         assertEquals(
             PasteInsertionState.FULL_INSERTED,
-            ClipboardPasteVerificationPolicy.insertionState("say ", "hello", "say hello ")
+            state("say ", inserted = "hello", observed = "say hello ")
         )
     }
 
     @Test
     fun unreadableOrUnexpectedEditorStateIsUnknownAndBlocksFullRetry() {
-        listOf(null, "", "different text").forEach { observed ->
-            val state = ClipboardPasteVerificationPolicy.insertionState("say ", "hello", observed)
-            assertEquals(PasteInsertionState.UNKNOWN, state)
-            assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(state))
+        listOf(null, "different text").forEach { observed ->
+            val result = state("say ", inserted = "hello", observed = observed)
+            assertEquals(PasteInsertionState.UNKNOWN, result)
+            assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(result))
         }
         // Editor changed in a way not caused by this paste (user typed).
         assertEquals(
             PasteInsertionState.UNKNOWN,
-            ClipboardPasteVerificationPolicy.insertionState("say ", "hello", "say hello there")
+            state("say ", inserted = "hello", observed = "say hello there")
         )
     }
 
@@ -221,9 +233,9 @@ class ClipboardPasteVerificationPolicyTest {
     fun deleteSucceededThenCommitFailedShowsNothingInsertedForRawPaste() {
         // Raw clipboard chip has deleteBeforeCursor = 0, so a true delete
         // result followed by commit false leaves the field unchanged.
-        val state = ClipboardPasteVerificationPolicy.insertionState("abc", "payload", "abc")
-        assertEquals(PasteInsertionState.NOTHING_INSERTED, state)
-        assertTrue(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(state))
+        val result = state("abc", inserted = "payload", observed = "abc")
+        assertEquals(PasteInsertionState.NOTHING_INSERTED, result)
+        assertTrue(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(result))
     }
 
     @Test
@@ -239,5 +251,102 @@ class ClipboardPasteVerificationPolicyTest {
                 listOf(true, false), PasteVerificationResult.UNVERIFIABLE
             )
         )
+    }
+
+    // ---- Empty field vs failed read (review fix 2) ----
+
+    @Test
+    fun emptyFieldWithSuccessfulReadAndUnchangedTextAllowsRetry() {
+        // A successful read of an empty field is "" (not null): when the
+        // second read is also "" nothing was inserted.
+        val result = state("", inserted = "hello", observed = "")
+        assertEquals(PasteInsertionState.NOTHING_INSERTED, result)
+        assertTrue(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(result))
+    }
+
+    @Test
+    fun emptyFieldWithFailedReadIsUnknownAndBlocksRetry() {
+        // First read unavailable (null) — even if second read returns "".
+        val firstFailed = state(null, inserted = "hello", observed = "")
+        assertEquals(PasteInsertionState.UNKNOWN, firstFailed)
+        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(firstFailed))
+        // Second read unavailable.
+        val secondFailed = state("", inserted = "hello", observed = null)
+        assertEquals(PasteInsertionState.UNKNOWN, secondFailed)
+        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(secondFailed))
+        // Both reads unavailable.
+        assertEquals(
+            PasteInsertionState.UNKNOWN,
+            state(null, inserted = "hello", observed = null)
+        )
+    }
+
+    @Test
+    fun emptyFieldPartialOrFullInsertIsDetected() {
+        assertEquals(
+            PasteInsertionState.PARTIAL_INSERTED,
+            state("", inserted = "hello", observed = "hel")
+        )
+        assertEquals(
+            PasteInsertionState.FULL_INSERTED,
+            state("", inserted = "hello", observed = "hello")
+        )
+        assertEquals(
+            PasteInsertionState.UNKNOWN,
+            state("", inserted = "hello", observed = "something else")
+        )
+    }
+
+    // ---- Text before cursor longer than 200 characters (review fix 1) ----
+
+    private val oldWindow = "b".repeat(200)
+    private val olderPrefix = "older-text-that-came-before-the-window-".repeat(10)
+
+    @Test
+    fun longFieldUnchangedTextIsNothingInsertedDespiteOlderPrefix() {
+        // First read returned only the last 200 chars; the second read returns
+        // extra older text before that window. Suffix comparison must classify
+        // this as NOTHING_INSERTED, not UNKNOWN.
+        val observed = olderPrefix + oldWindow
+        val result = state(oldWindow, windowFull = true, inserted = "copied payload", observed = observed)
+        assertEquals(PasteInsertionState.NOTHING_INSERTED, result)
+        assertTrue(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(result))
+    }
+
+    @Test
+    fun longFieldPartialInsertionAfter200CharsIsDetectedAndBlocksRetry() {
+        // Part of the payload landed after the 200-char window.
+        val observed = olderPrefix + oldWindow + "copied pa"
+        val result = state(oldWindow, windowFull = true, inserted = "copied payload", observed = observed)
+        assertEquals(PasteInsertionState.PARTIAL_INSERTED, result)
+        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(result))
+    }
+
+    @Test
+    fun longFieldFullInsertionWithFailedSpaceIsDetected() {
+        val withoutSpace = olderPrefix + oldWindow + "copied payload"
+        val result = state(oldWindow, windowFull = true, inserted = "copied payload", observed = withoutSpace)
+        assertEquals(PasteInsertionState.FULL_INSERTED, result)
+        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(result))
+        // Space succeeded: also FULL.
+        assertEquals(
+            PasteInsertionState.FULL_INSERTED,
+            state(oldWindow, windowFull = true, inserted = "copied payload", observed = withoutSpace + " ")
+        )
+    }
+
+    @Test
+    fun longFieldUnknownStateBlocksRetry() {
+        // Post-failure read missing or unrelated to the pre-paste window.
+        val missing = state(oldWindow, windowFull = true, inserted = "copied payload", observed = null)
+        assertEquals(PasteInsertionState.UNKNOWN, missing)
+        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(missing))
+        val unrelated = state(oldWindow, windowFull = true, inserted = "copied payload", observed = "b".repeat(100))
+        assertEquals(PasteInsertionState.UNKNOWN, unrelated)
+        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(unrelated))
+        // A payload that ends with the window text must still be FULL, not NOTHING.
+        val overlapping = state("abc", inserted = "xabc", observed = "abcxabc")
+        assertEquals(PasteInsertionState.FULL_INSERTED, overlapping)
+        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(overlapping))
     }
 }

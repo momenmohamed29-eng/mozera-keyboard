@@ -183,3 +183,7 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 
 - After a failed paste the service only reads the editor and classifies state (`NOTHING_INSERTED` / `PARTIAL_INSERTED` / `FULL_INSERTED` / `UNKNOWN`). Only `NOTHING_INSERTED` allows a retry; other states block the chip key in memory to prevent duplicate re-paste. No compensating delete/re-insert.
 - Word suggestion failure skips learning and refreshes the strip from real text. Limits documented in `docs/engineering/CLIPBOARD_PASTE_LIMITS.md`. Tests added. NOT VERIFIED ON DEVICE.
+
+### 2026-12-24 — v29 last review fix: 200-char window suffix comparison + empty-field vs failed-read distinction in insertionState — JVM tests; device pending
+
+- `insertionState()` now takes nullable first read, `beforeWindowFull`, and compares suffixes when the first read hit the 200-char limit (older text may precede the window). Empty field with successful read ("") can be NOTHING_INSERTED; unavailable read (null) is UNKNOWN and blocks retry. Tests added. NOT VERIFIED ON DEVICE.
