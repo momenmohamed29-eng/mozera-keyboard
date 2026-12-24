@@ -1224,44 +1224,14 @@ import java.io.FileOutputStream
         }
     }
 
-    internal fun LiquidGlassImeService.persistReconciledImageState(
-        prefs: android.content.SharedPreferences,
-        reconciled: ClipboardImageHashPolicy.ReconciledState
-    ): Boolean = prefs.edit()
-        .putStringSet("images", reconciled.images)
-        .putStringSet("image_hash_bindings", ClipboardImageHashPolicy.encodeBindings(reconciled.bindings))
-        .putStringSet("image_hashes", reconciled.hashes)
-        .commit()
-
     internal fun LiquidGlassImeService.deleteClipboardImage(name: String) {
         val prefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
         imageExecutor.execute {
-            synchronized(clipboardImageStorageLock) {
-                val directory = File(filesDir, "clipboard-images")
-                val file = File(directory, name)
-                val thumbKey = ClipboardThumbnailCachePolicy.key(name, file.length(), file.lastModified())
-                val storedImages = prefs.getStringSet("images", emptySet()) ?: emptySet()
-                val reconciled = reconcileClipboardImages(
-                    directory,
-                    storedImages,
-                    excludeNames = setOf(name)
-                )
-                val remaining = ClipboardImageHashPolicy.remove(reconciled.asState(), setOf(name))
-                val remainingPinned = (prefs.getStringSet("pinned_images", emptySet()) ?: emptySet()) - name
-                // State commit first, then file delete: an interrupted delete
-                // leaves only an orphan file that the next reconcile removes.
-                val committed = prefs.edit()
-                    .putStringSet("images", remaining.images)
-                    .putStringSet("image_hash_bindings", ClipboardImageHashPolicy.encodeBindings(remaining.bindings))
-                    .putStringSet("image_hashes", remaining.hashes)
-                    .putStringSet("pinned_images", remainingPinned)
-                    .commit()
-                if (committed) {
-                    file.delete()
-                    cleanupClipboardOrphans(directory, reconciled.orphanFiles)
-                }
-                clipboardThumbnailCache.remove(thumbKey)
-            }
+            val directory = File(filesDir, "clipboard-images")
+            val file = File(directory, name)
+            val thumbKey = ClipboardThumbnailCachePolicy.key(name, file.length(), file.lastModified())
+            ClipboardImagePersistence.deleteImage(prefs, directory, name)
+            clipboardThumbnailCache.remove(thumbKey)
             handler.post {
                 if (isClipboardPanelVisible && isInputViewShown) setInputView(onCreateInputView())
             }
@@ -1307,22 +1277,6 @@ import java.io.FileOutputStream
                     ?: throw IllegalArgumentException("صيغة الصورة غير مدعومة أو البيانات تالفة")
                 val hash = digest.digest().joinToString("") { "%02x".format(it) }
                 val dedupeKey = ClipboardImagePolicy.dedupeKey(tmp.length(), hash)
-                val storedImages = prefs.getStringSet("images", emptySet()) ?: emptySet()
-                val reconciled = reconcileClipboardImages(
-                    directory,
-                    storedImages,
-                    excludeNames = setOf(tmp.name)
-                )
-                // Content-hash deduplication always applies, including forced
-                // screenshot imports, so a retry cannot create a duplicate.
-                // forceImport only bypasses the previous-URI capture gate.
-                if (ClipboardImageHashPolicy.isDuplicate(dedupeKey, reconciled)) {
-                    tmp.delete()
-                    temp = null
-                    if (!persistReconciledImageState(prefs, reconciled)) return false
-                    cleanupClipboardOrphans(directory, reconciled.orphanFiles)
-                    return true
-                }
                 val extension = ClipboardImagePolicy.extensionForMime(detectedMime)
                 var finalFile = File(directory, "mozera_${stamp}_${System.nanoTime() % 100000}$extension")
                 var suffix = 1
@@ -1334,30 +1288,14 @@ import java.io.FileOutputStream
                 }
                 temp = null
                 destination = finalFile
-                val added = ClipboardImageHashPolicy.add(
-                    reconciled.images, reconciled.bindings, finalFile.name, dedupeKey
+                // Shared production persistence path: reconcile, deduplicate by
+                // content key, commit new state, then delete evicted/orphans.
+                val outcome = ClipboardImagePersistence.storeImageFile(
+                    prefs, directory, finalFile, dedupeKey, lastUri = source.toString()
                 )
-                val pinned = prefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
-                val evicted = ClipboardImageHashPolicy.evictionTargets(
-                    added.images, pinned, protectedNames = setOf(finalFile.name)
-                )
-                val afterEviction = ClipboardImageHashPolicy.remove(added, evicted)
-                // Commit state first, then delete files: a crash between the two
-                // leaves only orphans, which reconcile removes on the next run.
-                val committed = prefs.edit()
-                    .putStringSet("images", afterEviction.images)
-                    .putStringSet("image_hash_bindings", ClipboardImageHashPolicy.encodeBindings(afterEviction.bindings))
-                    .putStringSet("image_hashes", afterEviction.hashes)
-                    .putString("last_clipboard_image_uri", source.toString())
-                    .commit()
-                if (!committed) {
-                    finalFile.delete()
-                    destination = null
-                    return false
-                }
                 destination = null
-                evicted.forEach { File(directory, it).delete() }
-                cleanupClipboardOrphans(directory, reconciled.orphanFiles)
+                if (outcome == ClipboardImagePersistence.StoreOutcome.DUPLICATE) return true
+                if (outcome == ClipboardImagePersistence.StoreOutcome.FAILED) return false
                 clipboardThumbnailCache.remove(ClipboardThumbnailCachePolicy.key(finalFile.name, finalFile.length(), finalFile.lastModified()))
                 handler.post {
                     clipboardChipActive = true

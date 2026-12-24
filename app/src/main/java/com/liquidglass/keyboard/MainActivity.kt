@@ -1024,22 +1024,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 val hash = digest.digest().joinToString("") { "%02x".format(it) }
                 val dedupeKey = ClipboardImagePolicy.dedupeKey(tempFile.length(), hash)
-                val storedImages = prefs.getStringSet("images", emptySet()) ?: emptySet()
-                val reconciled = reconcileClipboardImages(
-                    imageDirectory,
-                    storedImages,
-                    excludeNames = setOf(tempFile.name)
-                )
-                if (ClipboardImageHashPolicy.isDuplicate(dedupeKey, reconciled)) {
-                    tempFile.delete()
-                    prefs.edit()
-                        .putStringSet("images", reconciled.images)
-                        .putStringSet("image_hash_bindings", ClipboardImageHashPolicy.encodeBindings(reconciled.bindings))
-                        .putStringSet("image_hashes", reconciled.hashes)
-                        .apply()
-                    cleanupClipboardOrphans(imageDirectory, reconciled.orphanFiles)
-                    return null
-                }
                 val extension = ClipboardImagePolicy.extensionForMime(detectedMime)
                 var imageFile = File(imageDirectory, "mozera_${stamp}_${System.nanoTime() % 100000}$extension")
                 var suffix = 1
@@ -1050,25 +1034,14 @@ class MainActivity : AppCompatActivity() {
                     tempFile.delete()
                     return "تعذر حفظ الصورة"
                 }
-                val added = ClipboardImageHashPolicy.add(reconciled.images, reconciled.bindings, imageFile.name, dedupeKey)
-                val pinned = prefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
-                val evicted = ClipboardImageHashPolicy.evictionTargets(
-                    added.images, pinned, protectedNames = setOf(imageFile.name)
+                // Shared production persistence path: reconcile, deduplicate by
+                // content key, commit new state, then delete evicted/orphans.
+                val outcome = ClipboardImagePersistence.storeImageFile(
+                    prefs, imageDirectory, imageFile, dedupeKey
                 )
-                val afterEviction = ClipboardImageHashPolicy.remove(added, evicted)
-                // Commit state first, then delete files: a crash between the two
-                // leaves only orphans, which reconcile removes on the next run.
-                val committed = prefs.edit()
-                    .putStringSet("images", afterEviction.images)
-                    .putStringSet("image_hash_bindings", ClipboardImageHashPolicy.encodeBindings(afterEviction.bindings))
-                    .putStringSet("image_hashes", afterEviction.hashes)
-                    .commit()
-                if (!committed) {
-                    imageFile.delete()
+                if (outcome == ClipboardImagePersistence.StoreOutcome.FAILED) {
                     return "تعذر حفظ بيانات الصورة"
                 }
-                evicted.forEach { File(imageDirectory, it).delete() }
-                cleanupClipboardOrphans(imageDirectory, reconciled.orphanFiles)
                 null
             }
         } catch (error: Exception) {
