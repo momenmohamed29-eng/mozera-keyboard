@@ -291,8 +291,10 @@ object SmartSuggestionEngine {
     // extend every key with the everyday continuations a Gboard user expects,
     // plus two-word contexts ("ان شاء" → الله) tried before unigrams.
     private val englishNextSeed: Map<String, List<String>> = mapOf(
+        "how" to listOf("are", "do", "is", "about", "did", "can"),
+        "are" to listOf("you", "the", "we", "there", "all", "so"),
         "i" to listOf("am", "will", "have", "want", "need", "was", "can", "just"),
-        "you" to listOf("are", "can", "will", "should", "must", "know", "want", "need"),
+        "you" to listOf("doing", "are", "can", "will", "should", "must", "know", "want", "need"),
         "we" to listOf("are", "can", "will", "should", "need", "have"),
         "he" to listOf("is", "will", "can", "has"),
         "she" to listOf("is", "will", "can", "has"),
@@ -380,6 +382,9 @@ object SmartSuggestionEngine {
     ).mapKeys { KeyboardTextNormalizer.normalize(it.key) }
 
     private val arabicNextSeed: Map<String, List<String>> = mapOf(
+        "كيف" to listOf("حالك", "بتاعك", "عندك", "أخبارك", "اليوم"),
+        "عامل" to listOf("ايه", "احلامك"),
+        "الحمد" to listOf("لله", "والله"),
         "انا" to listOf("هعمل", "هبعت", "عايز", "محتاج", "كتبت", "أكيد", "ممكن"),
         "انت" to listOf("عايز", "محتاج", "قولتلي", "جاهز", "شفت"),
         "احنا" to listOf("هنعمل", "معاك", "متفقين", "بانتظارك"),

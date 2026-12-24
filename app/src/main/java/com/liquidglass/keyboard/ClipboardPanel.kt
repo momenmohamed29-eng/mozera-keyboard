@@ -72,6 +72,9 @@ import java.io.FileOutputStream
                 val saved = runCatching {
                     saveClipboardImage(imageUri, showFeedback, forceImageImport)
                 }.getOrDefault(false)
+                if (!saved) handler.post {
+                    showToolbarMessage("تعذر حفظ الصورة — امنح الكيبورد إذن الصور من الإعدادات.")
+                }
                 if (saved) {
                     needsInputViewRefresh = true
                     handler.post {
@@ -103,6 +106,7 @@ import java.io.FileOutputStream
         clipboardChipActive = true
         clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
         clipboardChipImageName = null
+        clipboardChipConsumed = false
         if (isClipboardPanelVisible) {
             needsInputViewRefresh = true
             handler.post {
@@ -803,6 +807,9 @@ import java.io.FileOutputStream
 
     internal fun LiquidGlassImeService.maybeObserveScreenshots() {
         if (!KeyboardPrefs.isScreenshotImportEnabled(this) || !hasScreenshotPermission()) {
+            if (KeyboardPrefs.isScreenshotImportEnabled(this) && !hasScreenshotPermission()) {
+                showToolbarMessage("لقطات الشاشة تحتاج إذن الصور — فعّله من إعدادات الكيبورد.")
+            }
             screenshotObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
             screenshotObserver = null
             return
@@ -901,7 +908,10 @@ import java.io.FileOutputStream
             )
             val flags = android.view.inputmethod.InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION
             val inserted = currentInputConnection?.commitContent(info, flags, null) == true
-            if (!inserted) showToolbarMessage("التطبيق لا يدعم إدراج الصور مباشرة.")
+            if (inserted) {
+                clipboardChipActive = false
+                clipboardChipImageName = null
+            } else showToolbarMessage("التطبيق لا يدعم إدراج الصور مباشرة.")
         } catch (t: Throwable) {
             showToolbarMessage("تعذر إدراج الصورة.")
         }

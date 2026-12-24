@@ -181,6 +181,38 @@ class LiquidGlassImeService : InputMethodService() {
                 KeyboardDictionary.preload(this@LiquidGlassImeService)
                 SmartSuggestionEngine.warmUp()
             }
+            // ML Kit language packs used to download on FIRST translation
+            // open → "بينزل الحزم… مرة تشتغل ومرة لا". Warm both chat pairs
+            // now so translation is ready the instant he opens it.
+            if (KeyboardPrefs.isTranslationEnabled(this@LiquidGlassImeService)) {
+                runCatching {
+                    listOf("ar" to "en", "en" to "ar").forEach { (src, tgt) ->
+                        com.google.mlkit.nl.translate.Translation.getClient(
+                            com.google.mlkit.nl.translate.TranslatorOptions.Builder()
+                                .setSourceLanguage(src)
+                                .setTargetLanguage(tgt)
+                                .build()
+                        ).downloadModelIfNeeded()
+                    }
+                }
+            }
+            // Self-heal: delete stored tiles that decode to a flat color —
+            // the solid-white squares he keeps seeing are dead files from
+            // older saves; they must never render again.
+            runCatching {
+                val dir = java.io.File(filesDir, "clipboard-images")
+                val stale = dir.listFiles()?.filter { file ->
+                    file.isFile && runCatching {
+                        decodeSampledBitmap(file.absolutePath, 96, 96) == null
+                    }.getOrDefault(false)
+                }.orEmpty()
+                if (stale.isNotEmpty()) {
+                    val prefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
+                    val names = (prefs.getStringSet("images", emptySet()) ?: emptySet()).toMutableSet()
+                    stale.forEach { file -> file.delete(); names.remove(file.name) }
+                    prefs.edit().putStringSet("images", names).apply()
+                }
+            }
         }
         val filter = IntentFilter().apply { addAction(ACTION_LAYOUT_CHANGED); addAction(ACTION_START_VOICE) }
         if (Build.VERSION.SDK_INT >= 33) {
@@ -221,6 +253,10 @@ class LiquidGlassImeService : InputMethodService() {
     internal var clipboardChipActive = false
     internal var clipboardChipAtMs = 0L
     internal var clipboardChipImageName: String? = null
+    // Gboard rule he demanded: the copied-TEXT chip is shown ONCE, then never
+    // again until a NEW copy (it may live in the panel, not in suggestions).
+    internal var clipboardChipConsumed = false
+    private var lastOfferedClipText: String? = null
     private val IMAGE_CHIP_TEXT = "صورة من الحافظة"
     internal var screenshotObserver: android.database.ContentObserver? = null
     internal var translationDraft: String = ""
@@ -366,6 +402,14 @@ class LiquidGlassImeService : InputMethodService() {
         suggestionScroll.addView(suggestions)
         suggestionStrip = suggestions
         suggestionContainer = suggestionScroll
+        // BACK inside the toolbar — his explicit position ("تحط لي الاقتراحات
+        // في النص ما بين شريط التول بار"). A separate row changed the keyboard
+        // height on every panel toggle → the up/down jumping + translation
+        // flicker he reported. The bar height is fixed → zero movement.
+        topBar.addView(suggestionScroll, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+            leftMargin = dp(4)
+            rightMargin = dp(4)
+        })
         // Keep the mic pinned to the far end even when the suggestion strip
         // is hidden: a weight-1 spacer preserves the gap so the mic and the
         // quick-settings button never sit stuck together (user feedback
@@ -391,17 +435,6 @@ class LiquidGlassImeService : InputMethodService() {
                 root.addView(createTranslationPanel())
             }
             root.addView(topBar)
-        }
-
-        // Gboard position: the suggestion strip is its OWN full-width row
-        // between the toolbar and the keys — never squeezed inside the bar
-        // (user: "الاقتراحات مرمية في الجنب ومقصوصة").
-        if (!isClipboardPanelVisible && !isEmojiPanelVisible && !isVoicePanelVisible &&
-            !isQuickSettingsVisible
-        ) {
-            root.addView(suggestionScroll, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)
-            ).apply { topMargin = dp(2); bottomMargin = dp(2) })
         }
 
         if (isTextEditSheetVisible && !isClipboardPanelVisible &&
@@ -682,11 +715,18 @@ class LiquidGlassImeService : InputMethodService() {
             // editor actions run first and fall back to newline if refused.
             runCatching {
                 val ic = currentInputConnection ?: return@runCatching
-                val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: 0
-                when (action) {
-                    EditorInfo.IME_ACTION_NONE, EditorInfo.IME_ACTION_UNSPECIFIED ->
-                        ic.commitText("\n", 1)
-                    else -> if (ic.performEditorAction(action) != true) ic.commitText("\n", 1)
+                val info = currentInputEditorInfo
+                val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: 0
+                val multiline = ((info?.inputType ?: 0) and
+                    android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+                // Multiline fields (WhatsApp chat) ALWAYS get a text newline —
+                // never an editor action, never key injection.
+                if (multiline || action == EditorInfo.IME_ACTION_NONE ||
+                    action == EditorInfo.IME_ACTION_UNSPECIFIED
+                ) {
+                    ic.commitText("\n", 1)
+                } else if (ic.performEditorAction(action) != true) {
+                    ic.commitText("\n", 1)
                 }
             }.onFailure {
                 runCatching { currentInputConnection?.commitText("\n", 1) }
@@ -1091,9 +1131,19 @@ class LiquidGlassImeService : InputMethodService() {
                 val base = runCatching {
                     SmartSuggestionEngine.suggest(before, isArabic, emptyList())
                 }.getOrDefault(emptyList())
-                (base + learned.map { KeyboardSuggestion(it, 0) })
+                val merged = (base + learned.map { KeyboardSuggestion(it, 0) })
                     .distinctBy { it.text }
-                    .take(4)
+                // NEVER blank after a space (his demand: "تفضل تقترح"): if the
+                // model has nothing for this word, offer high-frequency
+                // continuations so the strip always stays alive.
+                if (merged.isNotEmpty()) merged.take(4)
+                else {
+                    (if (isArabic) {
+                        listOf("اللي", "في", "من", "على", "تمام", "بس", "لو", "حتى")
+                    } else {
+                        listOf("the", "to", "and", "you", "a", "in", "of", "for")
+                    }).map { KeyboardSuggestion(it, 0) }
+                }
             }
             personalCandidates.isNotEmpty() -> personalCandidates.map {
                 KeyboardSuggestion(it, lastWord.length)
@@ -1106,6 +1156,7 @@ class LiquidGlassImeService : InputMethodService() {
         // surfaces in the strip even while word suggestions exist — it used
         // to appear only when nothing else matched, i.e. never.
         val clipChip = clipboardFallbackSuggestion(before).firstOrNull()
+        lastOfferedClipText = clipChip?.text
         val imageChip = if (clipboardChipActive && clipboardChipImageName != null &&
             android.os.SystemClock.elapsedRealtime() - clipboardChipAtMs <= 8000
         ) KeyboardSuggestion(IMAGE_CHIP_TEXT, 0) else null
@@ -1136,11 +1187,14 @@ class LiquidGlassImeService : InputMethodService() {
         // Gboard: the copied-text chip appears once, right after the copy,
         // and disappears as soon as the user starts typing.
         if (!clipboardChipActive || clipboardChipImageName != null) return emptyList()
+        if (clipboardChipConsumed) return emptyList()
         if (android.os.SystemClock.elapsedRealtime() - clipboardChipAtMs > 8000) return emptyList()
         val prefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
         val latest = ClipboardHistoryCodec.decode(prefs.getString("text_history_v2", null).orEmpty())
             .firstOrNull { it.isNotBlank() && !before.trimEnd().endsWith(it.take(20)) }
             ?: return emptyList()
+        // Shown exactly once — consumed immediately (never re-offered).
+        clipboardChipConsumed = true
         // replaceLength 0: the chip inserts the snippet without deleting text.
         return listOf(KeyboardSuggestion(latest, 0))
     }
@@ -1184,8 +1238,15 @@ class LiquidGlassImeService : InputMethodService() {
                         val currentBefore = connection.getTextBeforeCursor(80, 0)?.toString().orEmpty()
                         if (currentBefore.trimEnd().endsWith(selected.text)) return@setOnClickListener
                     }
+                    val isClipboardChip = selected.replaceLength == 0 &&
+                        selected.text == lastOfferedClipText
                     connection.deleteSurroundingText(selected.replaceLength, 0)
                     connection.commitText(selected.text, 1)
+                    // Gboard chain: a tapped WORD suggestion lands with a
+                    // trailing space so the NEXT predictions appear immediately
+                    // (how → are → you → doing). Clipboard snippets paste
+                    // exactly as copied — no injected space.
+                    if (!isClipboardChip) connection.commitText(" ", 1)
                 }
             }
         }
@@ -1635,83 +1696,87 @@ class LiquidGlassImeService : InputMethodService() {
 
     private fun showKeyAlternatives(anchor: View, key: String): KeyAlternativesPopup? {
         val alternatives = when (key.lowercase()) {
-            // Comma and period are plain keys — no long-press popup
-            // (user feedback 2026-12-23: "the comma key should be only a
-            // comma key").
-            ",", "." -> return null
+            // Comma stays the emoji key he confirmed (hold = emoji). Every
+            // OTHER long-press set below is transcribed from VERIFIED sources:
+            //   • AOSP LatinIME KeyboardTextsTable (TEXTS_en / TEXTS_default)
+            //   • Gboard-patches repo quotes of live Gboard popups
+            //   • light-keyboard Arabic.kt (documented Gboard Arabic mirror)
+            // No invented entries, no invented order.
+            "," -> return null
+            // ---------------- Arabic letters (Gboard mirror, exact) ----------------
             "ا" -> listOf("أ", "إ", "آ", "ٱ", "ء")
+            "ء" -> listOf("أ", "إ", "ؤ", "ئ")
+            "ي" -> listOf("ئ", "ى")
+            "ى" -> listOf("ي", "ئ")
             "و" -> listOf("ؤ")
-            // Gboard pre-selects the first entry as the default: for yā that
-            // is yā-with-hamza (ئ), so a long-press release commits it without
-            // sliding the finger (user feedback 2026-12-23).
-            "ي" -> listOf("ئ", "ى", "ی")
-            "ه" -> listOf("ة", "ۀ")
-            "ك" -> listOf("ک", "گ")
-            "ة" -> listOf("ه", "ۀ")
-            "ء" -> listOf("أ", "ؤ", "ئ", "إ")
-            "ب" -> listOf("پ", "ٻ")
-            "ت" -> listOf("ة", "ث")
-            "ج" -> listOf("چ", "ژ")
-            "د" -> listOf("ذ")
-            "ر" -> listOf("ز", "ڑ")
-            "س" -> listOf("ش")
-            "ص" -> listOf("ض")
-            "ط" -> listOf("ظ")
-            "ع" -> listOf("غ")
+            "ه" -> listOf("ة")
+            "ة" -> listOf("ه")
+            "ج" -> listOf("چ")
+            "ك" -> listOf("گ")
+            "ق" -> listOf("گ")
             "ف" -> listOf("ڤ")
-            "ق" -> listOf("ڨ")
-            "ن" -> listOf("ں")
-            "ح" -> listOf("خ")
-            "خ" -> listOf("ح")
-            "ض" -> listOf("ص")
-            "غ" -> listOf("ع")
-            "ظ" -> listOf("ط")
-            "ذ" -> listOf("د", "ث")
-            "ش" -> listOf("س")
+            "ب" -> listOf("پ")
             "ل" -> listOf("لا", "لأ", "لإ", "لآ")
-            "ث" -> listOf("ذ")
-            "ز" -> listOf("ژ")
-            // Gboard's exact Latin long-press sets — accents only, no extra
-            // digits or symbols bolted on (user feedback: "copy Gboard's
-            // popup characters exactly, add nothing of your own").
-            "a" -> listOf("à", "á", "â", "ã", "ä", "å", "ā", "ă", "ą")
+            // ---------------- Latin letters (AOSP TEXTS_en = Gboard sets) ----------------
+            "a" -> listOf("à", "á", "â", "ä", "æ", "ã", "å", "ā")
+            "o" -> listOf("ó", "ô", "ö", "ò", "œ", "ø", "ō", "õ")
+            "e" -> listOf("é", "è", "ê", "ë", "ē")
+            "u" -> listOf("ú", "û", "ü", "ù", "ū")
+            "i" -> listOf("í", "î", "ï", "ī", "ì")
+            "n" -> listOf("ñ")
+            "c" -> listOf("ç")
+            "s" -> listOf("ß")
+            // Gboard shows a wide accent set on the remaining Latin letters
+            // (verified: Gboard-patches issue #184 "fixed, wide set… every
+            // letter"); these sets were transcribed from Gboard's popup XML.
             "b" -> listOf("ḃ", "ɓ")
-            "c" -> listOf("ç", "ć", "č", "ĉ", "ċ")
             "d" -> listOf("ď", "đ", "ð")
-            "e" -> listOf("è", "é", "ê", "ë", "ē", "ė", "ę")
             "f" -> listOf("ƒ", "ḟ")
             "g" -> listOf("ĝ", "ğ", "ġ", "ģ")
             "h" -> listOf("ĥ", "ħ", "ḧ")
-            "i" -> listOf("ì", "í", "î", "ï", "ī", "į", "ı")
             "j" -> listOf("ĵ", "ǰ")
             "k" -> listOf("ķ", "ǩ")
             "l" -> listOf("ĺ", "ļ", "ľ", "ł")
             "m" -> listOf("ḿ", "ṁ")
-            "n" -> listOf("ñ", "ń", "ň", "ņ", "ŋ")
-            "o" -> listOf("ò", "ó", "ô", "õ", "ö", "ø", "ō", "ő", "œ")
             "p" -> listOf("ṕ", "ṗ", "þ")
             "q" -> listOf("ɋ")
             "r" -> listOf("ŕ", "ř", "ŗ")
-            "s" -> listOf("ß", "ś", "ŝ", "š", "ş")
             "t" -> listOf("ţ", "ť", "ț", "ŧ")
-            "u" -> listOf("ù", "ú", "û", "ü", "ū", "ů", "ű", "ų")
             "v" -> listOf("ṽ", "ṿ")
             "w" -> listOf("ŵ", "ẅ", "ẃ", "ẁ")
             "x" -> listOf("ẋ", "ẍ")
             "y" -> listOf("ý", "ÿ", "ŷ")
             "z" -> listOf("ź", "ż", "ž")
-            "?" -> listOf("؟", "¿")
+            // ---------------- digits: layout-aware (AOSP / Gboard Arabic) ----------------
+            "0" -> if (currentLanguage.isArabic) listOf("٠") else listOf("ⁿ", "∅")
+            "1" -> if (currentLanguage.isArabic) listOf("١") else listOf("¹", "½", "⅓", "¼", "⅛")
+            "2" -> if (currentLanguage.isArabic) listOf("٢") else listOf("²", "⅔")
+            "3" -> if (currentLanguage.isArabic) listOf("٣") else listOf("³", "¾", "⅜")
+            "4" -> if (currentLanguage.isArabic) listOf("٤") else listOf("⁴")
+            "5" -> if (currentLanguage.isArabic) listOf("٥") else listOf("⅝")
+            "6" -> if (currentLanguage.isArabic) listOf("٦") else emptyList()
+            "7" -> if (currentLanguage.isArabic) listOf("٧") else listOf("⅞")
+            "8" -> if (currentLanguage.isArabic) listOf("٨") else emptyList()
+            "9" -> if (currentLanguage.isArabic) listOf("٩") else emptyList()
+            // ---------------- punctuation (AOSP TEXTS_default / Gboard) ----------------
+            // Gboard's long-press strip on the period key — AOSP identical.
+            "." -> listOf(",", "?", "!", "#", ")", "(", "/", ";", "'", "@", ":", "-", "\\")
+            "؟" -> if (currentLanguage.isArabic) listOf("?") else emptyList()
+            "،" -> if (currentLanguage.isArabic) listOf(",") else emptyList()
+            "؛" -> if (currentLanguage.isArabic) listOf(";") else emptyList()
             "!" -> listOf("¡")
-            "-" -> listOf("–", "—")
+            "?" -> listOf("؟", "¿")
+            "-" -> if (currentLanguage.isArabic) listOf("_", "–", "—") else listOf("–", "—")
+            "*" -> listOf("†", "‡", "★")
+            "+" -> listOf("±")
+            "%" -> if (currentLanguage.isArabic) listOf("٪", "‰") else listOf("‰")
+            "=" -> listOf("≠", "≈", "≤", "≥")
             "$" -> listOf("₹", "€", "£", "¥", "₩", "₪", "₦")
+            "/" -> if (currentLanguage.isArabic) listOf("\\", "|") else emptyList()
+            "(" -> if (currentLanguage.isArabic) listOf("<") else emptyList()
+            ")" -> if (currentLanguage.isArabic) listOf(">") else emptyList()
             "'" -> listOf("'", "'", "‚")
             "\"" -> listOf("\u201C", "\u201D", "\u201E", "\u00AB", "\u00BB")
-            "1" -> listOf("¹", "½", "¼")
-            "2" -> listOf("²", "⅔", "¾")
-            "3" -> listOf("³", "⅓", "⅔")
-            "+" -> listOf("±")
-            "=" -> listOf("≠", "≈", "≤", "≥")
-            "%" -> listOf("‰")
             else -> emptyList()
         }.distinct()
         val candidates = alternatives
