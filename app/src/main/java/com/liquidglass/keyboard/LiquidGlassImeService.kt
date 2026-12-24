@@ -1509,10 +1509,12 @@ class LiquidGlassImeService : InputMethodService() {
     private fun ensureClipboardChipThumbnail(imageName: String, file: File) {
         val thumbKey = ClipboardThumbnailCachePolicy.key(file.name, file.length(), file.lastModified())
         val cached = clipboardThumbnailCache.get(thumbKey)
-        if (cached != null && !cached.isRecycled) {
+        if (ClipboardThumbnailDecodePolicy.isValid(cached)) {
             clipboardChipThumbnail = cached
             clipboardChipThumbnailName = imageName
             return
+        } else if (cached != null) {
+            clipboardThumbnailCache.remove(thumbKey)
         }
         if (clipboardChipThumbnailRequested == imageName) return
         clipboardChipThumbnailRequested = imageName
@@ -1521,7 +1523,7 @@ class LiquidGlassImeService : InputMethodService() {
             val bm = runCatching {
                 decodeSampledBitmapForDisplay(file.absolutePath, side, side)
             }.getOrNull()
-            if (bm != null) clipboardThumbnailCache.put(thumbKey, bm)
+            if (ClipboardThumbnailDecodePolicy.isValid(bm) && bm != null) clipboardThumbnailCache.put(thumbKey, bm)
             handler.post {
                 if (bm == null) {
                     if (clipboardChipThumbnailRequested == imageName) {

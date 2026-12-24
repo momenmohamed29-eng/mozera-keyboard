@@ -216,6 +216,13 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Build/lint/tests: testDebugUnitTest 237 tests / 0 failures; lintDebug 0 errors; compileDebugSources success; assembleDebug success.
 - NOT VERIFIED ON DEVICE (Honor 400 Pro not available in the workspace).
 
+### 2026-12-24 — v35.2 (branch freebuff/mozera-repairs): complete clipboard reliability production fixes — JVM tests; device pending
+
+- White/blank thumbnails: added ClipboardThumbnailDecodePolicy (valid = non-recycled, positive dimensions); decode results validated before cache/bind in panel and chip; invalid decode shows broken placeholder; valid low-variation (incl. all-white) images preserved; recycled/stale entries evicted; stale tile binding guard strengthened. isUniformBitmap intentionally not used in display path.
+- Screenshot cursor: composite (DATE_ADDED, _ID) cursor with DESC sort by both; failed items tracked in screenshot_failed_imports set for retry; cursor advances only on success; budgets enforced; progress persisted per item.
+- Insertion audit: added isSensitiveEditor guard to File overload; both overloads use atomic ConcurrentSet.add; MIME via extension; unsupported apps receive failure message; commitContent result not claimed as consumption.
+- Tests: 271 JVM tests, 0 failures (new ClipboardThumbnailDecodePolicyTest + updated screenshot policy tests). Android integration/device behavior still unverified.
+
 ### 2026-12-24 — v35.1 (branch freebuff/mozera-repairs): close critical gaps from v35 review — JVM tests; device pending
 
 - Task 1 (insertion guard): replaced separate `canStart()` + `add()` with atomic `ConcurrentSet.add()` (Boolean result) in both `insertClipboardImage()` overloads; blank names rejected; finally still releases. Guard only prevents overlapping re-entrant/concurrent inserts of the same file name within one process; it does NOT prove the target app consumed the content (`commitContent` true = accepted request only). Sequential inserts remain allowed.

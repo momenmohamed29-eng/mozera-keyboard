@@ -626,18 +626,20 @@ import java.io.FileOutputStream
                     }
                     val thumbKey = ClipboardThumbnailCachePolicy.key(file.name, file.length(), file.lastModified())
                     val cachedThumb = clipboardThumbnailCache.get(thumbKey)
-                    if (cachedThumb != null && !cachedThumb.isRecycled) {
-                        applyBitmap(cachedThumb)
+                    if (ClipboardThumbnailDecodePolicy.isValid(cachedThumb)) {
+                        applyBitmap(cachedThumb!!)
                     } else {
+                        if (cachedThumb != null) clipboardThumbnailCache.remove(thumbKey)
                         imageExecutor.execute {
                             val bm = runCatching {
                                 decodeSampledBitmapForDisplay(file.absolutePath, dp(64), dp(64))
                             }.getOrNull()
-                            if (bm != null) clipboardThumbnailCache.put(thumbKey, bm)
+                            val valid = ClipboardThumbnailDecodePolicy.isValid(bm)
+                            if (valid && bm != null) clipboardThumbnailCache.put(thumbKey, bm)
                             thumb.post {
                                 // Never bind a late decode to a recycled/other tile.
-                                if (thumb.tag != name) return@post
-                                if (bm != null) applyBitmap(bm) else showBrokenPlaceholder()
+                                if (ClipboardThumbnailDecodePolicy.isStaleBinding(thumb.tag, name)) return@post
+                                if (valid && bm != null) applyBitmap(bm) else showBrokenPlaceholder()
                             }
                         }
                     }
@@ -996,7 +998,10 @@ import java.io.FileOutputStream
         if (!ScreenshotImportPolicy.shouldRun(KeyboardPrefs.isScreenshotImportEnabled(this), hasScreenshotPermission())) return
         try {
             val clipPrefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
-            val lastImported = clipPrefs.getLong("last_screenshot_import", 0L)
+            val cursorMs = clipPrefs.getLong("last_screenshot_import", 0L)
+            val cursorId = clipPrefs.getLong("last_screenshot_import_id", 0L)
+            val failedRaw = clipPrefs.getStringSet("screenshot_failed_imports", emptySet()) ?: emptySet()
+            val failedSet = failedRaw.toMutableSet()
             val uri = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
             val pathColumn = if (modern) {
@@ -1012,8 +1017,9 @@ import java.io.FileOutputStream
             )
             val selection = "$pathColumn LIKE ? OR $pathColumn LIKE ?"
             val args = arrayOf("%Screenshot%", "%screenshot%")
-            val sort = "${android.provider.MediaStore.Images.Media.DATE_ADDED} DESC"
-            var newestImported = lastImported
+            val sort = "${android.provider.MediaStore.Images.Media.DATE_ADDED} DESC, ${android.provider.MediaStore.Images.Media._ID} DESC"
+            var cursorMsVar = cursorMs
+            var cursorIdVar = cursorId
             var importedCount = 0
             contentResolver.query(uri, projection, selection, args, sort)?.use { cursor ->
                 val dateIndex = cursor.getColumnIndexOrThrow(
@@ -1027,16 +1033,34 @@ import java.io.FileOutputStream
                 ) {
                     scanned++
                     val dateAdded = cursor.getLong(dateIndex) * 1000L
-                    if (!ScreenshotImportPolicy.shouldImport(dateAdded, lastImported)) break
                     val id = cursor.getLong(idIndex)
+                    val key = "$dateAdded:$id"
+                    val inFailed = key in failedSet
+                    if (!ScreenshotImportPolicy.shouldProcess(dateAdded, id, cursorMsVar, cursorIdVar, inFailed)) break
                     val imageUri = android.content.ContentUris.withAppendedId(uri, id)
                     val saved = runCatching {
                         saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
                     }.getOrDefault(false)
-                    if (saved) importedCount++
-                    newestImported = ScreenshotImportPolicy.nextCursor(newestImported, dateAdded, saved)
+                    if (saved) {
+                        importedCount++
+                        failedSet.remove(key)
+                        if (ScreenshotImportPolicy.compareCursor(dateAdded, id, cursorMsVar, cursorIdVar) > 0) {
+                            cursorMsVar = dateAdded
+                            cursorIdVar = id
+                        }
+                    } else {
+                        failedSet.add(key)
+                        if (failedSet.size > ScreenshotImportPolicy.MAX_FAILED_SET_SIZE) {
+                            // Evict an arbitrary oldest entry to cap size.
+                            failedSet.remove(failedSet.firstOrNull())
+                        }
+                    }
                     // Persist per item so a crash mid-scan does not lose progress.
-                    clipPrefs.edit().putLong("last_screenshot_import", newestImported).apply()
+                    clipPrefs.edit()
+                        .putLong("last_screenshot_import", cursorMsVar)
+                        .putLong("last_screenshot_import_id", cursorIdVar)
+                        .putStringSet("screenshot_failed_imports", failedSet)
+                        .apply()
                 }
             }
         } catch (t: Throwable) { /* gallery unreadable: keep keyboard alive */ }
@@ -1100,6 +1124,10 @@ import java.io.FileOutputStream
 
     /** Insert a stored clipboard image into the focused field (FileProvider URI + commitContent). */
     internal fun LiquidGlassImeService.insertClipboardImage(file: java.io.File): Boolean {
+        if (isSensitiveEditor()) {
+            showToolbarMessage("إدراج الصور متوقف داخل الحقول الحساسة.")
+            return false
+        }
         if (file.name.isBlank() || !clipboardImageInserting.add(file.name)) {
             showToolbarMessage("جاري إدراج الصورة…")
             return false

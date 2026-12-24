@@ -15,25 +15,20 @@ class ScreenshotImportPolicyTest {
     }
 
     @Test
-    fun shouldImportOnlyNewerThanCursor() {
-        assertTrue(ScreenshotImportPolicy.shouldImport(1000L, 500L))
-        assertFalse(ScreenshotImportPolicy.shouldImport(500L, 500L))
-        assertFalse(ScreenshotImportPolicy.shouldImport(400L, 500L))
+    fun compareCursorOrdersByDateThenId() {
+        assertTrue(ScreenshotImportPolicy.compareCursor(1000L, 5L, 500L, 1L) > 0)
+        assertTrue(ScreenshotImportPolicy.compareCursor(500L, 1L, 1000L, 5L) < 0)
+        // same timestamp distinguished by id
+        assertTrue(ScreenshotImportPolicy.compareCursor(1000L, 5L, 1000L, 3L) > 0)
+        assertEquals(0, ScreenshotImportPolicy.compareCursor(1000L, 5L, 1000L, 5L))
     }
 
     @Test
-    fun nextCursorAdvancesOnImport() {
-        assertEquals(1000L, ScreenshotImportPolicy.nextCursor(500L, 1000L, true))
-    }
-
-    @Test
-    fun nextCursorStaysOnFailure() {
-        assertEquals(500L, ScreenshotImportPolicy.nextCursor(500L, 1000L, false))
-    }
-
-    @Test
-    fun nextCursorNeverMovesBackwards() {
-        assertEquals(1000L, ScreenshotImportPolicy.nextCursor(1000L, 500L, true))
+    fun shouldProcessNewerOrFailed() {
+        assertTrue(ScreenshotImportPolicy.shouldProcess(1000L, 5L, 500L, 1L, false))
+        assertFalse(ScreenshotImportPolicy.shouldProcess(500L, 1L, 1000L, 5L, false))
+        // failed item retries even if older than cursor
+        assertTrue(ScreenshotImportPolicy.shouldProcess(500L, 1L, 1000L, 5L, true))
     }
 
     @Test
@@ -50,5 +45,6 @@ class ScreenshotImportPolicyTest {
     fun constants() {
         assertEquals(10, ScreenshotImportPolicy.MAX_IMPORTS_PER_RUN)
         assertEquals(40, ScreenshotImportPolicy.MAX_SCANNED_PER_RUN)
+        assertEquals(50, ScreenshotImportPolicy.MAX_FAILED_SET_SIZE)
     }
 }
