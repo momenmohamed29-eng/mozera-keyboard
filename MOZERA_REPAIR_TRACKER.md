@@ -216,6 +216,15 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Build/lint/tests: testDebugUnitTest 237 tests / 0 failures; lintDebug 0 errors; compileDebugSources success; assembleDebug success.
 - NOT VERIFIED ON DEVICE (Honor 400 Pro not available in the workspace).
 
+### 2026-12-24 — v35.1 (branch freebuff/mozera-repairs): close critical gaps from v35 review — JVM tests; device pending
+
+- Task 1 (insertion guard): replaced separate `canStart()` + `add()` with atomic `ConcurrentSet.add()` (Boolean result) in both `insertClipboardImage()` overloads; blank names rejected; finally still releases. Guard only prevents overlapping re-entrant/concurrent inserts of the same file name within one process; it does NOT prove the target app consumed the content (`commitContent` true = accepted request only). Sequential inserts remain allowed.
+- Task 2 (thumbnail identity): `ClipboardThumbnailCachePolicy` now accepts an optional content hash to disambiguate metadata collisions; invalidation added on image delete; metadata key retained for app-managed immutable files (no UI-thread hashing).
+- Task 3 (screenshot discovery): extracted `ScreenshotImportPolicy` for lifecycle decisions (shouldRun/shouldImport/nextCursor/budgets); import cursor now advances only on successful import so transient failures retry; added a single delayed retry on keyboard open for MediaStore indexing lag. Documented remaining OS/OEM limits (permission, indexing timing, OEM paths, partial photo access) — no background polling or continuous monitoring added.
+- Tests: updated `ClipboardImageInsertionPolicyTest`, `ClipboardThumbnailCachePolicyTest`, added `ScreenshotImportPolicyTest`. JVM policy tests only; Android integration tests (ContentResolver/MediaStore) require a device/emulator and are not run here.
+- Build/lint/tests: pending this commit.
+- NOT VERIFIED ON DEVICE (Honor 400 Pro not available).
+
 ### 2026-12-24 — v35 (branch freebuff/mozera-repairs): clipboard reliability + image insertion guard — JVM tests; device pending
 
 - Root-cause focus: thumbnail cache keyed only by file name could reuse a preview for replaced content; image insertion had no in-flight duplicate guard; lifecycle/panel reset already in place from v30.

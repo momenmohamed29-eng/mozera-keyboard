@@ -664,6 +664,7 @@ import java.io.FileOutputStream
                             .toMutableSet().apply { remove(name) }
                         historyPrefs.edit().putStringSet("images", remaining)
                             .putStringSet("pinned_images", remainingPinned).apply()
+                        clipboardThumbnailCache.remove(ClipboardThumbnailCachePolicy.key(file.name, file.length(), file.lastModified()))
                         file.delete()
                         setInputView(onCreateInputView())
                     }), LinearLayout.LayoutParams(0, dp(30), 1f))
@@ -977,6 +978,12 @@ import java.io.FileOutputStream
         }
         screenshotObserver = observer
         imageExecutor.execute { runCatching { importLatestScreenshot() } }
+        // MediaStore indexing of a freshly captured screenshot can lag behind
+        // the keyboard open. A single delayed retry (lifecycle-tied, not
+        // continuous polling) catches captures indexed shortly after open.
+        handler.postDelayed({
+            if (isInputViewShown) imageExecutor.execute { runCatching { importLatestScreenshot() } }
+        }, 1500L)
     }
 
     /**
@@ -986,7 +993,7 @@ import java.io.FileOutputStream
      * fallback only for older supported versions.
      */
     internal fun LiquidGlassImeService.importLatestScreenshot() {
-        if (!KeyboardPrefs.isScreenshotImportEnabled(this) || !hasScreenshotPermission()) return
+        if (!ScreenshotImportPolicy.shouldRun(KeyboardPrefs.isScreenshotImportEnabled(this), hasScreenshotPermission())) return
         try {
             val clipPrefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
             val lastImported = clipPrefs.getLong("last_screenshot_import", 0L)
@@ -1014,18 +1021,21 @@ import java.io.FileOutputStream
                 )
                 val idIndex = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Images.Media._ID)
                 var scanned = 0
-                while (cursor.moveToNext() && importedCount < 10 && scanned < 40) {
+                while (cursor.moveToNext() &&
+                    ScreenshotImportPolicy.withinScanBudget(scanned) &&
+                    ScreenshotImportPolicy.withinImportBudget(importedCount)
+                ) {
                     scanned++
                     val dateAdded = cursor.getLong(dateIndex) * 1000L
-                    if (dateAdded <= lastImported) break
+                    if (!ScreenshotImportPolicy.shouldImport(dateAdded, lastImported)) break
                     val id = cursor.getLong(idIndex)
                     val imageUri = android.content.ContentUris.withAppendedId(uri, id)
                     val saved = runCatching {
                         saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
                     }.getOrDefault(false)
                     if (saved) importedCount++
-                    if (dateAdded > newestImported) newestImported = dateAdded
-                    // Advance per item so one unreadable file never blocks the rest.
+                    newestImported = ScreenshotImportPolicy.nextCursor(newestImported, dateAdded, saved)
+                    // Persist per item so a crash mid-scan does not lose progress.
                     clipPrefs.edit().putLong("last_screenshot_import", newestImported).apply()
                 }
             }
@@ -1090,11 +1100,10 @@ import java.io.FileOutputStream
 
     /** Insert a stored clipboard image into the focused field (FileProvider URI + commitContent). */
     internal fun LiquidGlassImeService.insertClipboardImage(file: java.io.File): Boolean {
-        if (!ClipboardImageInsertionPolicy.canStart(clipboardImageInserting, file.name)) {
+        if (file.name.isBlank() || !clipboardImageInserting.add(file.name)) {
             showToolbarMessage("جاري إدراج الصورة…")
             return false
         }
-        clipboardImageInserting.add(file.name)
         try {
             val uri = androidx.core.content.FileProvider.getUriForFile(
                 this, "$packageName.fileprovider", file
@@ -1223,11 +1232,10 @@ import java.io.FileOutputStream
             showToolbarMessage("التطبيق المفتوح لا يدعم استقبال الصور من لوحة المفاتيح.")
             return false
         }
-        if (!ClipboardImageInsertionPolicy.canStart(clipboardImageInserting, fileName)) {
+        if (fileName.isBlank() || !clipboardImageInserting.add(fileName)) {
             showToolbarMessage("جاري إدراج الصورة…")
             return false
         }
-        clipboardImageInserting.add(fileName)
         try {
             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", imageFile)
             val mimeType = when (imageFile.extension.lowercase()) {
