@@ -178,3 +178,8 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 
 - Chip paste path now records every `deleteSurroundingText()` / `commitText()` Boolean result, stops on `false`, and consumes the clipboard chip only when all executed edits returned true AND cursor verification is not FAILED. `UNVERIFIABLE` (editor hides surrounding text) cannot override a refused edit.
 - Pure policy: `ClipboardPasteVerificationPolicy.operationsSucceeded()` + `pasteSucceeded()`; tests added. NOT VERIFIED ON DEVICE.
+
+### 2026-12-24 — v29 final limited review: partial InputConnection failures in clipboard paste path — JVM tests; device pending
+
+- After a failed paste the service only reads the editor and classifies state (`NOTHING_INSERTED` / `PARTIAL_INSERTED` / `FULL_INSERTED` / `UNKNOWN`). Only `NOTHING_INSERTED` allows a retry; other states block the chip key in memory to prevent duplicate re-paste. No compensating delete/re-insert.
+- Word suggestion failure skips learning and refreshes the strip from real text. Limits documented in `docs/engineering/CLIPBOARD_PASTE_LIMITS.md`. Tests added. NOT VERIFIED ON DEVICE.

@@ -1,5 +1,6 @@
 package com.liquidglass.keyboard
 
+import com.liquidglass.keyboard.ClipboardPasteVerificationPolicy.PasteInsertionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -168,5 +169,75 @@ class ClipboardPasteVerificationPolicyTest {
         // null = operation not needed (for example no delete for a raw paste).
         assertTrue(ClipboardPasteVerificationPolicy.operationsSucceeded(listOf(null, true)))
         assertFalse(ClipboardPasteVerificationPolicy.operationsSucceeded(listOf(null, false)))
+    }
+
+    // ---- Partial failure states (review fix: no rollback in InputConnection) ----
+
+    @Test
+    fun unchangedEditorMeansNothingWasInsertedAndRetryIsAllowed() {
+        val state = ClipboardPasteVerificationPolicy.insertionState("say ", "hello world", "say ")
+        assertEquals(PasteInsertionState.NOTHING_INSERTED, state)
+        assertTrue(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(state))
+    }
+
+    @Test
+    fun someInsertedCharactersMeanPartialStateAndBlockFullRetry() {
+        // commitText returned false after inserting only part of the payload.
+        val state = ClipboardPasteVerificationPolicy.insertionState("say ", "hello world", "say hello ")
+        assertEquals(PasteInsertionState.PARTIAL_INSERTED, state)
+        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(state))
+        // Deleting or re-pasting here would duplicate or remove user text.
+    }
+
+    @Test
+    fun fullTextWithoutSpaceMeansFullInsertedAndBlocksSpaceRetry() {
+        // Word inserted, trailing space failed: retrying the chip would
+        // re-insert or delete the word, so the retry is blocked.
+        val state = ClipboardPasteVerificationPolicy.insertionState("say ", "hello", "say hello")
+        assertEquals(PasteInsertionState.FULL_INSERTED, state)
+        assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(state))
+        // Space already present is also FULL, not a partial state.
+        assertEquals(
+            PasteInsertionState.FULL_INSERTED,
+            ClipboardPasteVerificationPolicy.insertionState("say ", "hello", "say hello ")
+        )
+    }
+
+    @Test
+    fun unreadableOrUnexpectedEditorStateIsUnknownAndBlocksFullRetry() {
+        listOf(null, "", "different text").forEach { observed ->
+            val state = ClipboardPasteVerificationPolicy.insertionState("say ", "hello", observed)
+            assertEquals(PasteInsertionState.UNKNOWN, state)
+            assertFalse(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(state))
+        }
+        // Editor changed in a way not caused by this paste (user typed).
+        assertEquals(
+            PasteInsertionState.UNKNOWN,
+            ClipboardPasteVerificationPolicy.insertionState("say ", "hello", "say hello there")
+        )
+    }
+
+    @Test
+    fun deleteSucceededThenCommitFailedShowsNothingInsertedForRawPaste() {
+        // Raw clipboard chip has deleteBeforeCursor = 0, so a true delete
+        // result followed by commit false leaves the field unchanged.
+        val state = ClipboardPasteVerificationPolicy.insertionState("abc", "payload", "abc")
+        assertEquals(PasteInsertionState.NOTHING_INSERTED, state)
+        assertTrue(ClipboardPasteVerificationPolicy.retryFullPasteAllowed(state))
+    }
+
+    @Test
+    fun partialStateNeverCountsAsPasted() {
+        assertFalse(
+            ClipboardPasteVerificationPolicy.pasteSucceeded(
+                listOf(true, false), PasteVerificationResult.FAILED
+            )
+        )
+        // Even if the cursor looked unverifiable, a false edit still fails.
+        assertFalse(
+            ClipboardPasteVerificationPolicy.pasteSucceeded(
+                listOf(true, false), PasteVerificationResult.UNVERIFIABLE
+            )
+        )
     }
 }

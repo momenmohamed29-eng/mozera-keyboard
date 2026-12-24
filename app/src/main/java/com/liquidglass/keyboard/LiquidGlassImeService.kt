@@ -249,6 +249,14 @@ class LiquidGlassImeService : InputMethodService() {
     internal var clipboardChipThumbnail: android.graphics.Bitmap? = null
     private var clipboardChipThumbnailName: String? = null
     private var clipboardChipThumbnailRequested: String? = null
+    /**
+     * Clipboard keys whose last attempt left text in the editor (partial/full
+     * insert or unknown editor state). A full retry would duplicate text, so
+     * these keys are blocked from automatic re-paste for this process.
+     * Android InputConnection offers no rollback; see
+     * docs/engineering/CLIPBOARD_PASTE_LIMITS.md.
+     */
+    private val clipboardChipRetryBlocked = LinkedHashSet<String>()
     /** Explicit X dismiss control rendered beside the clipboard chip. */
     internal var clipboardDismissView: TextView? = null
     private val IMAGE_CHIP_TEXT = ClipboardSuggestionPolicy.IMAGE_CHIP_TEXT
@@ -1306,6 +1314,7 @@ class LiquidGlassImeService : InputMethodService() {
         val updated = ClipboardSuggestionPolicy.addConsumed(consumedClipboardKeys(), key)
         prefs.edit().putStringSet(CONSUMED_CHIP_KEYS, updated).apply()
         clipboardChipActive = false
+        clipboardChipRetryBlocked.remove(key)
         if (pendingClipboardChip?.clipboardKey == key) {
             pendingClipboardChip = null
             clipboardChipThumbnail = null
@@ -1495,6 +1504,16 @@ class LiquidGlassImeService : InputMethodService() {
                 } else {
                     val connection = currentInputConnection ?: return@setOnClickListener
                     val isClipboardChip = selected.isClipboard()
+                    val clipboardKey = selected.clipboardKey
+                    // Retry guard: a previous failed attempt left part (or all)
+                    // of the text in the editor, or its state is unknown. Do
+                    // not run the edits again; ask the user to check the field.
+                    if (isClipboardChip && clipboardKey != null &&
+                        clipboardKey in clipboardChipRetryBlocked
+                    ) {
+                        showToolbarMessage("تم إدراج جزء من النص بالفعل. راجع الحقل، وانسخ النص من جديد للمحاولة مرة أخرى.")
+                        return@setOnClickListener
+                    }
                     val payload = if (isClipboardChip) {
                         selected.clipboardPayload ?: selected.text
                     } else selected.text
@@ -1549,8 +1568,36 @@ class LiquidGlassImeService : InputMethodService() {
                             selected.clipboardKey?.let { markClipboardSuggestionConsumed(it) }
                             updateSmartSuggestions()
                         } else {
+                            // Partial failure handling: only READ the editor to
+                            // learn what landed. Never delete or re-insert text
+                            // (InputConnection has no rollback).
+                            val observed = runCatching {
+                                connection.getTextBeforeCursor(
+                                    before.length + plan.textToCommit.length + 16, 0
+                                )?.toString()
+                            }.getOrNull()
+                            val state = ClipboardPasteVerificationPolicy.insertionState(
+                                beforeCursor = before,
+                                insertedText = plan.textToCommit,
+                                observedBeforeCursor = observed
+                            )
+                            if (clipboardKey != null &&
+                                !ClipboardPasteVerificationPolicy.retryFullPasteAllowed(state)
+                            ) {
+                                clipboardChipRetryBlocked.add(clipboardKey)
+                                // Bound memory: keep only the most recent keys.
+                                while (clipboardChipRetryBlocked.size > 32) {
+                                    clipboardChipRetryBlocked.remove(clipboardChipRetryBlocked.first())
+                                }
+                            }
                             showToolbarMessage("تعذر لصق النص من الحافظة. جرّب مرة أخرى.")
                         }
+                    } else if (!operationsOk) {
+                        // Word suggestion failed midway (for example the word
+                        // was inserted but the space failed). Refresh the strip
+                        // from the real editor text so a retry never reuses a
+                        // stale replaceLength. No compensating edits.
+                        updateSmartSuggestions()
                     }
                     if (!isClipboardChip && operationsOk && plan.textToCommit.isNotEmpty()) {
                         val normalized = KeyboardTextNormalizer.normalize(plan.textToCommit)

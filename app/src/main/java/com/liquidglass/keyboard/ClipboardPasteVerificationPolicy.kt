@@ -75,4 +75,54 @@ object ClipboardPasteVerificationPolicy {
         operationResults: List<Boolean?>,
         verification: PasteVerificationResult
     ): Boolean = operationsSucceeded(operationResults) && countsAsPasted(verification)
+
+    /** What a failed attempt actually left in the editor (read-only check). */
+    enum class PasteInsertionState {
+        NOTHING_INSERTED,
+        PARTIAL_INSERTED,
+        FULL_INSERTED,
+        UNKNOWN
+    }
+
+    /**
+     * Inspects the editor text after a failed attempt. Android
+     * InputConnection cannot be rolled back, so this only classifies the
+     * state; it never suggests a compensating delete or re-insert.
+     *
+     * @param beforeCursor text before the cursor captured BEFORE any edit.
+     * @param insertedText the text the paste tried to insert.
+     * @param observedBeforeCursor text read back after the failure, or null.
+     */
+    fun insertionState(
+        beforeCursor: String,
+        insertedText: String,
+        observedBeforeCursor: String?
+    ): PasteInsertionState {
+        if (insertedText.isEmpty()) return PasteInsertionState.UNKNOWN
+        if (observedBeforeCursor == null || observedBeforeCursor.isEmpty()) {
+            // Editor hides surrounding text: cannot prove nothing landed.
+            return PasteInsertionState.UNKNOWN
+        }
+        if (observedBeforeCursor == beforeCursor) {
+            return PasteInsertionState.NOTHING_INSERTED
+        }
+        if (!observedBeforeCursor.startsWith(beforeCursor)) {
+            return PasteInsertionState.UNKNOWN
+        }
+        val remainder = observedBeforeCursor.substring(beforeCursor.length)
+        return when {
+            remainder == insertedText || remainder == "$insertedText " ->
+                PasteInsertionState.FULL_INSERTED
+            remainder.isNotEmpty() && insertedText.startsWith(remainder) ->
+                PasteInsertionState.PARTIAL_INSERTED
+            else -> PasteInsertionState.UNKNOWN
+        }
+    }
+
+    /**
+     * A full paste retry is safe ONLY when the editor proves nothing landed.
+     * Partial/full/unknown states block the retry to prevent duplicate text.
+     */
+    fun retryFullPasteAllowed(state: PasteInsertionState): Boolean =
+        state == PasteInsertionState.NOTHING_INSERTED
 }
