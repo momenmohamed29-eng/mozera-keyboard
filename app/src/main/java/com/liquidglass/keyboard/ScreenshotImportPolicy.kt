@@ -17,8 +17,7 @@ package com.liquidglass.keyboard
 object ScreenshotImportPolicy {
     const val MAX_IMPORTS_PER_RUN: Int = 10
     const val MAX_SCANNED_PER_RUN: Int = 40
-    const val MAX_FAILED_SET_SIZE: Int = 50
-    const val MAX_FAILED_RETRIES: Int = 3
+    const val MAX_FAILED_SET_SIZE: Int = 500
 
     fun shouldRun(enabled: Boolean, hasPermission: Boolean): Boolean =
         enabled && hasPermission
@@ -49,23 +48,6 @@ object ScreenshotImportPolicy {
         val id = parts[1].toLongOrNull() ?: return null
         val attempts = parts[2].toIntOrNull() ?: return null
         return Triple(ms, id, attempts)
-    }
-
-    fun shouldAbandon(attempts: Int): Boolean = attempts >= MAX_FAILED_RETRIES
-
-    /**
-     * Deterministic overflow candidate: entry with most attempts; tie-break
-     * smallest ms then id. Returns null if under capacity.
-     */
-    fun overflowCandidate(entries: Set<String>): String? {
-        if (entries.size < MAX_FAILED_SET_SIZE) return null
-        val parsed = entries.mapNotNull { e ->
-            parseFailedEntry(e)?.let { (ms, id, attempts) -> Pair(e, Triple(ms, id, attempts)) }
-        }
-        if (parsed.isEmpty()) return entries.firstOrNull()
-        return parsed.sortedWith(compareByDescending<Pair<String, Triple<Long, Long, Int>>> { it.second.third }
-            .thenBy { it.second.first }
-            .thenBy { it.second.second }).first().first
     }
 
     // Back-compat helpers

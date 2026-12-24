@@ -216,6 +216,15 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Build/lint/tests: testDebugUnitTest 237 tests / 0 failures; lintDebug 0 errors; compileDebugSources success; assembleDebug success.
 - NOT VERIFIED ON DEVICE (Honor 400 Pro not available in the workspace).
 
+### 2026-12-24 — v35.5 (branch freebuff/mozera-repairs): screenshot import cursor + bounded retention + MIME + dedup — JVM tests; device pending
+
+- Cursor: scan uses snapshot cursor for eligibility so newer success cannot hide older eligible items; retry phase independent.
+- Retention: bounded (MAX_FAILED_SET_SIZE=500) without lossy eviction; new pending records skipped when full; persisted via SharedPreferences StringSet.
+- Dedup: content-hash dedup always applies even for forceImport; retry cannot duplicate.
+- MIME: ClipboardImageMimePolicy exact + wildcard compatibility; applied in unified insert.
+- Obsolete policies removed: MAX_FAILED_RETRIES, shouldAbandon, overflowCandidate.
+- Tests: 278 JVM tests, 0 failures (+ ClipboardImageMimePolicyTest).
+
 ### 2026-12-24 — v35.4 (branch freebuff/mozera-repairs): final clipboard reliability corrections — JVM tests; device pending
 
 - Safe Bitmap validation: null-first, isRecycled before dimensions, exception-safe, dimensions check; white/low-variation preserved. Applied in ClipboardThumbnailDecodePolicy + panel + chip.

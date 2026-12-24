@@ -1033,6 +1033,11 @@ import java.io.FileOutputStream
                 val entry = ScreenshotImportPolicy.failedEntry(ms, id, attempts)
                 // remove any older entry for same item
                 failedSet.removeAll { ScreenshotImportPolicy.parseFailedEntry(it)?.let { t -> t.first == ms && t.second == id } == true }
+                // Bounded storage: if at capacity, preserve existing pending records
+                // and do not silently evict; skip adding this new failure.
+                if (failedSet.size >= ScreenshotImportPolicy.MAX_FAILED_SET_SIZE && entry !in failedSet) {
+                    return
+                }
                 failedSet.add(entry)
             }
 
@@ -1062,7 +1067,10 @@ import java.io.FileOutputStream
                 persist()
             }
 
-            // Phase 2: scan new items newer than cursor.
+            // Phase 2: scan new items newer than the cursor snapshot taken before this scan,
+            // so a newer success during the scan cannot hide older eligible items.
+            val scanStartMs = cursorMsVar
+            val scanStartId = cursorIdVar
             var scanned = 0
             contentResolver.query(uri, projection, selection, args, sort)?.use { cursor ->
                 val dateIndex = cursor.getColumnIndexOrThrow(
@@ -1079,7 +1087,7 @@ import java.io.FileOutputStream
                     // skip items already handled in retry phase
                     val alreadyFailed = failedSet.any { ScreenshotImportPolicy.parseFailedEntry(it)?.let { t -> t.first == dateAdded && t.second == id } == true }
                     if (alreadyFailed) continue
-                    if (!ScreenshotImportPolicy.shouldProcessNewer(dateAdded, id, cursorMsVar, cursorIdVar)) break
+                    if (!ScreenshotImportPolicy.shouldProcessNewer(dateAdded, id, scanStartMs, scanStartId)) break
                     val imageUri = android.content.ContentUris.withAppendedId(uri, id)
                     val saved = runCatching {
                         saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
@@ -1169,10 +1177,18 @@ import java.io.FileOutputStream
             showToolbarMessage("ملف الصورة لم يعد موجودًا. أعد إضافته إلى الحافظة.")
             return false
         }
-        val supported = currentInputEditorInfo?.contentMimeTypes?.any {
-            it == "image/*" || it.startsWith("image/")
-        } == true
-        if (!supported) {
+        val extMime = android.webkit.MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(file.extension.lowercase())
+        val mime = if (extMime != null && extMime.startsWith("image/")) extMime else when (file.extension.lowercase()) {
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "jpg", "jpeg" -> "image/jpeg"
+            else -> "image/*"
+        }
+        val editorMimes = currentInputEditorInfo?.contentMimeTypes
+        val mimeCompatible = ClipboardImageMimePolicy.isCompatible(mime, editorMimes)
+        if (!mimeCompatible) {
             showToolbarMessage("التطبيق المفتوح لا يدعم استقبال الصور من لوحة المفاتيح.")
             return false
         }
@@ -1184,15 +1200,6 @@ import java.io.FileOutputStream
             val uri = androidx.core.content.FileProvider.getUriForFile(
                 this, "$packageName.fileprovider", file
             )
-            val extMime = android.webkit.MimeTypeMap.getSingleton()
-                .getMimeTypeFromExtension(file.extension.lowercase())
-            val mime = if (extMime != null && extMime.startsWith("image/")) extMime else when (file.extension.lowercase()) {
-                "png" -> "image/png"
-                "webp" -> "image/webp"
-                "gif" -> "image/gif"
-                "jpg", "jpeg" -> "image/jpeg"
-                else -> "image/*"
-            }
             val info = android.view.inputmethod.InputContentInfo(
                 uri, android.content.ClipDescription("MOZERA clipboard image", arrayOf(mime)), null
             )
@@ -1249,7 +1256,10 @@ import java.io.FileOutputStream
             val hash = digest.digest().joinToString("") { "%02x".format(it) }
             val dedupeKey = ClipboardImagePolicy.dedupeKey(file.length(), hash)
             val hashes = (prefs.getStringSet("image_hashes", emptySet()) ?: emptySet()).toMutableSet()
-            if (dedupeKey in hashes && !forceImport) {
+            // Content-hash deduplication always applies, including forced screenshot
+            // imports, so a retry cannot create a duplicate clipboard entry.
+            // forceImport only bypasses the previous-URI capture gate.
+            if (dedupeKey in hashes) {
                 file.delete()
                 destination = null
                 return true
