@@ -187,3 +187,12 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 ### 2026-12-24 — v29 last review fix: 200-char window suffix comparison + empty-field vs failed-read distinction in insertionState — JVM tests; device pending
 
 - `insertionState()` now takes nullable first read, `beforeWindowFull`, and compares suffixes when the first read hit the 200-char limit (older text may precede the window). Empty field with successful read ("") can be NOTHING_INSERTED; unavailable read (null) is UNKNOWN and blocks retry. Tests added. NOT VERIFIED ON DEVICE.
+
+
+### 2026-12-24 — v30 master engineering task (branch freebuff/mozera-repairs): Keyboard Core isolation + clipboard/screenshots/long text/timestamps + autocorrect Space + translation timeout/search/recents + Arabic ? + open reset + UI spacing — JVM tests + lint + build; device pending
+
+- Root causes and fixes are documented in `docs/engineering/KEYBOARD_CORE_v30.md`.
+- New pure files: `ClipboardTimeFormatter.kt`, `RecentLanguagePolicy.kt`; upgraded `ClipboardHistoryCodec.kt` (v3 entries with timestamps), `KeyboardSymbolLayouts.primaryFor`.
+- Android integration: `LiquidGlassImeService.kt`, `ClipboardPanel.kt`, `TranslationPanel.kt`, `LiveTranslationController.kt`, `KeyboardPrefs.kt`, `KeyboardDictionary.kt`.
+- New JVM tests: `ClipboardHistoryV3Test`, `RecentLanguagePolicyTest`, `KeyboardSymbolLayoutsTest` (+ long-prompt strip preview test).
+- NOT VERIFIED ON DEVICE (Honor 400 Pro not available in the workspace).
