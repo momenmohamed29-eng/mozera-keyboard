@@ -9,7 +9,13 @@ package com.liquidglass.keyboard
 data class KeyboardSuggestion(
     val text: String,
     /** Number of UTF-16 code units to replace immediately before the cursor. */
-    val replaceLength: Int
+    val replaceLength: Int,
+    /** Non-null only for clipboard chips: lifecycle key for consume/dismiss. */
+    val clipboardKey: String? = null,
+    /** Full copied text to paste; [text] may be a shorter preview. */
+    val clipboardPayload: String? = null,
+    /** Stored image file name when this chip previews a clipboard image. */
+    val clipboardImageName: String? = null
 )
 
 object SmartSuggestionEngine {

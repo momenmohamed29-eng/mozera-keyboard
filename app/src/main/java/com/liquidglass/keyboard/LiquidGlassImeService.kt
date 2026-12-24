@@ -236,16 +236,20 @@ class LiquidGlassImeService : InputMethodService() {
     internal var clipboardSortNewest = true
     internal var clipboardManageFolders = false
     internal var clipboardAddingFolder = false
-    // Gboard-style copy chip: shows ONCE right after a copy, vanishes the
-    // moment the user types, lives on only inside the clipboard panel.
+    // Clipboard suggestion chip lifecycle (review notes 2/3): a fresh copy sets
+    // Active + time + image name. Consumption is key-based and persisted ONLY
+    // after a successful paste or an explicit X dismiss — never while the
+    // suggestion is being prepared.
     internal var clipboardChipActive = false
     internal var clipboardChipAtMs = 0L
     internal var clipboardChipImageName: String? = null
-    // Gboard rule he demanded: the copied-TEXT chip is shown ONCE, then never
-    // again until a NEW copy (it may live in the panel, not in suggestions).
-    internal var clipboardChipConsumed = false
-    private var lastOfferedClipText: String? = null
-    private val IMAGE_CHIP_TEXT = "صورة من الحافظة"
+    /** Chip shown in the current strip; survives async word-suggestion updates. */
+    internal var pendingClipboardChip: KeyboardSuggestion? = null
+    /** Explicit X dismiss control rendered beside the clipboard chip. */
+    internal var clipboardDismissView: TextView? = null
+    private val IMAGE_CHIP_TEXT = ClipboardSuggestionPolicy.IMAGE_CHIP_TEXT
+    private val CLIPBOARD_PREFS = "mozera_smart_clipboard"
+    private val CONSUMED_CHIP_KEYS = "consumed_chip_keys"
     internal var screenshotObserver: android.database.ContentObserver? = null
     internal var translationDraft: String = ""
     internal var translationSourceLanguage: String = "auto"
@@ -375,6 +379,22 @@ class LiquidGlassImeService : InputMethodService() {
             gravity = Gravity.CENTER
             setPadding(dp(2), dp(1), dp(2), dp(1))
         }
+        // Explicit X to hide the clipboard suggestion (review note 3). Lives
+        // next to the first slot and is visible only with a clipboard chip.
+        val dismissChip = makeActionButton("✕") { dismissClipboardSuggestion() }.apply {
+            visibility = View.GONE
+            textSize = 11f
+            contentDescription = "إخفاء اقتراح الحافظة"
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            maxLines = 1
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+        }
+        suggestions.addView(
+            dismissChip,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(1); rightMargin = dp(1) }
+        )
+        clipboardDismissView = dismissChip
         repeat(4) {
             val chip = makeActionButton("") { }
             chip.visibility = View.GONE
@@ -1088,6 +1108,7 @@ class LiquidGlassImeService : InputMethodService() {
             translationEditor.text?.toString()
         } else currentInputConnection?.getTextBeforeCursor(100, 0)?.toString()
         if (isSensitive || !KeyboardPrefs.isShowSuggestionsEnabled(this) || before.isNullOrBlank()) {
+            pendingClipboardChip = null
             renderSuggestions(emptyList())
             return
         }
@@ -1095,6 +1116,7 @@ class LiquidGlassImeService : InputMethodService() {
         if (isEmojiPanelVisible || isVoicePanelVisible || isQuickSettingsVisible ||
             isClipboardPanelVisible
         ) {
+            pendingClipboardChip = null
             renderSuggestions(emptyList())
             return
         }
@@ -1114,13 +1136,10 @@ class LiquidGlassImeService : InputMethodService() {
             ((currentLanguage.isArabic && lastWordLatin) || (!currentLanguage.isArabic && lastWordArabic))
         val afterSpace = before.lastOrNull()?.isWhitespace() == true
 
-        // The clipboard chip is ALWAYS the first slot (Gboard): copied text
-        // surfaces in the strip even while word suggestions exist.
-        val clipChip = clipboardFallbackSuggestion(before).firstOrNull()
-        lastOfferedClipText = clipChip?.text
-        val imageChip = if (clipboardChipActive && clipboardChipImageName != null &&
-            android.os.SystemClock.elapsedRealtime() - clipboardChipAtMs <= 8000
-        ) KeyboardSuggestion(IMAGE_CHIP_TEXT, 0) else null
+        // The clipboard chip is ALWAYS the first slot and is computed WITHOUT
+        // changing its lifecycle state (review note 2). It is merged again on
+        // every render so async word suggestions never hide it (review note 1).
+        pendingClipboardChip = currentClipboardSuggestion(before)
 
         // Everything below is pure/offline work. It runs on a background
         // executor so key input and the space key never wait for suggestion
@@ -1132,10 +1151,7 @@ class LiquidGlassImeService : InputMethodService() {
             }.getOrDefault(emptyList())
             handler.post {
                 if (requestId != suggestionRequestId) return@post
-                val mergedStrip = (listOfNotNull(clipChip, imageChip) + immediate)
-                    .distinctBy { it.text }
-                    .take(suggestionViews.size.coerceAtLeast(1))
-                renderSuggestions(mergedStrip)
+                renderSuggestions(composeStrip(immediate))
             }
 
             // Dictionary indexing remains off the IME main thread. Personal
@@ -1159,7 +1175,8 @@ class LiquidGlassImeService : InputMethodService() {
                                 translationInputField?.text?.toString()
                             } else currentInputConnection?.getTextBeforeCursor(100, 0)?.toString()
                             if (latestText != before) return@post
-                            renderSuggestions(suggestions)
+                            // Late dictionary results keep the clipboard chip.
+                            renderSuggestions(composeStrip(suggestions))
                         }
                     }
                 }
@@ -1212,21 +1229,99 @@ class LiquidGlassImeService : InputMethodService() {
         return result.take(4)
     }
 
-    private fun clipboardFallbackSuggestion(before: String): List<KeyboardSuggestion> {
-        if (!KeyboardPrefs.isSmartClipboardEnabled(this)) return emptyList()
-        // Gboard: the copied-text chip appears once, right after the copy,
-        // and disappears as soon as the user starts typing.
-        if (!clipboardChipActive || clipboardChipImageName != null) return emptyList()
-        if (clipboardChipConsumed) return emptyList()
-        if (android.os.SystemClock.elapsedRealtime() - clipboardChipAtMs > 8000) return emptyList()
-        val prefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
+    /**
+     * Current clipboard chip candidate (text OR image) with a short preview.
+     * PURE read: it never marks the chip consumed — that happens only after a
+     * verified paste or an explicit X dismiss (review notes 2/3).
+     */
+    private fun currentClipboardSuggestion(before: String): KeyboardSuggestion? {
+        if (!KeyboardPrefs.isSmartClipboardEnabled(this)) return null
+        if (!clipboardChipActive) return null
+        val now = android.os.SystemClock.elapsedRealtime()
+        val withinWindow = ClipboardSuggestionPolicy.withinWindow(clipboardChipAtMs, now)
+        val consumed = consumedClipboardKeys()
+        val imageName = clipboardChipImageName
+        if (imageName != null) {
+            val key = ClipboardSuggestionPolicy.imageKey(imageName)
+            if (!ClipboardSuggestionPolicy.shouldOffer(
+                    key, consumed, smartClipboardEnabled = true,
+                    active = clipboardChipActive, withinWindow = withinWindow
+                )
+            ) return null
+            val file = File(File(filesDir, "clipboard-images"), imageName)
+            if (!file.exists()) return null
+            return KeyboardSuggestion(
+                text = IMAGE_CHIP_TEXT,
+                replaceLength = 0,
+                clipboardKey = key,
+                clipboardImageName = imageName
+            )
+        }
+        val prefs = getSharedPreferences(CLIPBOARD_PREFS, MODE_PRIVATE)
         val latest = ClipboardHistoryCodec.decode(prefs.getString("text_history_v2", null).orEmpty())
             .firstOrNull { it.isNotBlank() && !before.trimEnd().endsWith(it.take(20)) }
-            ?: return emptyList()
-        // Shown exactly once — consumed immediately (never re-offered).
-        clipboardChipConsumed = true
+            ?: return null
+        val key = ClipboardSuggestionPolicy.textKey(latest)
+        if (!ClipboardSuggestionPolicy.shouldOffer(
+                key, consumed, smartClipboardEnabled = true,
+                active = clipboardChipActive, withinWindow = withinWindow
+            )
+        ) return null
         // replaceLength 0: the chip inserts the snippet without deleting text.
-        return listOf(KeyboardSuggestion(latest, 0))
+        return KeyboardSuggestion(
+            text = ClipboardSuggestionPolicy.previewText(latest),
+            replaceLength = 0,
+            clipboardKey = key,
+            clipboardPayload = latest
+        )
+    }
+
+    internal fun consumedClipboardKeys(): Set<String> =
+        getSharedPreferences(CLIPBOARD_PREFS, MODE_PRIVATE)
+            .getStringSet(CONSUMED_CHIP_KEYS, emptySet()) ?: emptySet()
+
+    /** Marks one clipboard chip as consumed/hidden (persisted across restarts). */
+    internal fun markClipboardSuggestionConsumed(key: String) {
+        val prefs = getSharedPreferences(CLIPBOARD_PREFS, MODE_PRIVATE)
+        val updated = ClipboardSuggestionPolicy.addConsumed(consumedClipboardKeys(), key)
+        prefs.edit().putStringSet(CONSUMED_CHIP_KEYS, updated).apply()
+        clipboardChipActive = false
+        if (pendingClipboardChip?.clipboardKey == key) pendingClipboardChip = null
+    }
+
+    /** Explicit X on the clipboard chip: hide it now and never re-offer it. */
+    internal fun dismissClipboardSuggestion() {
+        val key = pendingClipboardChip?.clipboardKey
+            ?: clipboardChipImageName?.let { ClipboardSuggestionPolicy.imageKey(it) }
+        if (key != null) {
+            markClipboardSuggestionConsumed(key)
+        } else {
+            clipboardChipActive = false
+            pendingClipboardChip = null
+        }
+        // Immediate UI removal, then recalculate the row.
+        val filtered = lastRenderedSuggestions.filterNot { it.isClipboard() }.toList()
+        renderSuggestions(composeStrip(filtered))
+        updateSmartSuggestions()
+    }
+
+    /** Final strip = clipboard chip first + current suggestions, bounded by slots. */
+    private fun composeStrip(suggestions: List<KeyboardSuggestion>): List<KeyboardSuggestion> =
+        ClipboardSuggestionPolicy.mergeIntoStrip(
+            pendingClipboardChip,
+            suggestions,
+            suggestionViews.size.coerceAtLeast(1)
+        )
+
+    /** Confirms that the pasted clipboard text really reached the editor. */
+    private fun verifyClipboardPaste(connection: InputConnection, pasted: String): Boolean {
+        if (pasted.isEmpty()) return true
+        val tail = runCatching {
+            connection.getTextBeforeCursor(minOf(600, pasted.length + 64), 0)?.toString().orEmpty()
+        }.getOrDefault("")
+        if (tail.isEmpty()) return false
+        val probe = pasted.takeLast(minOf(24, pasted.length))
+        return tail.endsWith(probe) || tail.contains(probe)
     }
 
     private fun renderSuggestions(suggestions: List<KeyboardSuggestion>) {
@@ -1234,6 +1329,8 @@ class LiquidGlassImeService : InputMethodService() {
         if (suggestions == lastRenderedSuggestions) return
         lastRenderedSuggestions = suggestions
         suggestionContainer?.visibility = if (suggestions.isEmpty()) View.GONE else View.VISIBLE
+        clipboardDismissView?.visibility =
+            if (suggestions.any { it.isClipboard() }) View.VISIBLE else View.GONE
         // Gboard styling: the main candidate (first word suggestion, or the
         // first next-word after a space) is bold and a step larger; the
         // clipboard chip and weaker alternates stay regular weight.
@@ -1267,30 +1364,47 @@ class LiquidGlassImeService : InputMethodService() {
                 val translationEditor = translationInputField?.takeIf { isTranslationPanelVisible }
                 if (translationEditor != null) {
                     val end = translationEditor.selectionEnd.coerceAtLeast(0)
-                    val start = (end - selected.replaceLength).coerceAtLeast(0)
                     val text = translationEditor.text
+                    val isClipboardChip = selected.isClipboard()
+                    val insertValue = if (isClipboardChip) {
+                        selected.clipboardPayload ?: selected.text
+                    } else selected.text
                     val plan = SuggestionCommitPolicy.plan(
-                        suggestion = selected.text,
+                        suggestion = insertValue,
                         replaceLength = selected.replaceLength,
                         beforeCursor = text?.substring(0, end).orEmpty(),
                         afterCursor = text?.let { if (end < it.length) it.substring(end) else "" }.orEmpty(),
-                        isClipboardChip = false
+                        isClipboardChip = isClipboardChip
                     )
                     val deleteStart = (end - plan.deleteBeforeCursor).coerceAtLeast(0)
-                    text?.replace(deleteStart, end, plan.textToCommit)
-                    var cursor = deleteStart + plan.textToCommit.length
-                    if (plan.appendSpace) {
-                        text?.insert(cursor.coerceAtMost(text.length), " ")
-                        cursor += 1
+                    runCatching {
+                        text?.replace(deleteStart, end, plan.textToCommit)
+                        var cursor = deleteStart + plan.textToCommit.length
+                        if (plan.appendSpace) {
+                            text?.insert(cursor.coerceAtMost(text.length), " ")
+                            cursor += 1
+                        }
+                        translationEditor.setSelection(cursor.coerceAtMost(text?.length ?: cursor))
+                    }.onSuccess {
+                        if (isClipboardChip) {
+                            selected.clipboardKey?.let { markClipboardSuggestionConsumed(it) }
+                            updateSmartSuggestions()
+                        } else if (plan.textToCommit.contains(' ')) {
+                            PhraseStore.recordUsage(plan.textToCommit)
+                        }
                     }
-                    translationEditor.setSelection(cursor.coerceAtMost(text?.length ?: cursor))
-                    if (plan.textToCommit.contains(' ')) PhraseStore.recordUsage(plan.textToCommit)
-                } else if (selected.text == IMAGE_CHIP_TEXT) {
-                    clipboardChipImageName?.let { insertClipboardImage(it) }
+                } else if (selected.clipboardImageName != null) {
+                    // Image chip: consume only when the target app accepted it.
+                    if (insertClipboardImage(selected.clipboardImageName)) {
+                        selected.clipboardKey?.let { markClipboardSuggestionConsumed(it) }
+                        updateSmartSuggestions()
+                    }
                 } else {
                     val connection = currentInputConnection ?: return@setOnClickListener
-                    val isClipboardChip = selected.replaceLength == 0 &&
-                        selected.text == lastOfferedClipText
+                    val isClipboardChip = selected.isClipboard()
+                    val payload = if (isClipboardChip) {
+                        selected.clipboardPayload ?: selected.text
+                    } else selected.text
                     // User bug C: tapping a suggestion inserts it and exactly
                     // one trailing space (no duplicates, no space after
                     // clipboard snippets, emoji or terminal punctuation).
@@ -1301,19 +1415,30 @@ class LiquidGlassImeService : InputMethodService() {
                         connection.getTextAfterCursor(60, 0)?.toString().orEmpty()
                     }.getOrDefault("")
                     val plan = SuggestionCommitPolicy.plan(
-                        suggestion = selected.text,
+                        suggestion = payload,
                         replaceLength = selected.replaceLength,
                         beforeCursor = before,
                         afterCursor = after,
                         isClipboardChip = isClipboardChip
                     )
                     correctionRequestId += 1
-                    runCatching {
+                    val committed = runCatching {
                         if (plan.deleteBeforeCursor > 0) {
                             connection.deleteSurroundingText(plan.deleteBeforeCursor, 0)
                         }
                         if (plan.textToCommit.isNotEmpty()) connection.commitText(plan.textToCommit, 1)
                         if (plan.appendSpace) connection.commitText(" ", 1)
+                        true
+                    }.getOrDefault(false)
+                    if (isClipboardChip) {
+                        // Lifecycle: consume ONLY after the paste is verified.
+                        val pasted = committed && verifyClipboardPaste(connection, plan.textToCommit)
+                        if (pasted) {
+                            selected.clipboardKey?.let { markClipboardSuggestionConsumed(it) }
+                            updateSmartSuggestions()
+                        } else {
+                            showToolbarMessage("تعذر لصق النص من الحافظة. جرّب مرة أخرى.")
+                        }
                     }
                     if (!isClipboardChip && plan.textToCommit.isNotEmpty()) {
                         val normalized = KeyboardTextNormalizer.normalize(plan.textToCommit)
@@ -1464,7 +1589,12 @@ class LiquidGlassImeService : InputMethodService() {
     }
 
     private fun commitKeyboardText(value: String) {
-        if (value.any { it.isLetter() }) clipboardChipActive = false
+        if (value.any { it.isLetter() }) {
+            clipboardChipActive = false
+            // Typing dismisses the visible text chip (image chips stay until
+            // used/dismissed); lifecycle state is still only changed by paste/X.
+            if (pendingClipboardChip?.clipboardImageName == null) pendingClipboardChip = null
+        }
         if (isTranslationPanelVisible) {
             val field = translationInputField
             if (field != null) {

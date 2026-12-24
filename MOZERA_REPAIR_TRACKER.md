@@ -135,3 +135,21 @@ The English layout is untouched (not mirrored). Tests: full suite green.
   thumbnail cache, hash dedupe, multi-select Android 13+ photo picker, decode
   probe, new-screenshot batch import with RELATIVE_PATH, allowBackup=false.
 - Tests: 159/159 JVM green. NOT VERIFIED ON DEVICE.
+
+### 2026-12-24 — v29 review fixes (branch freebuff/mozera-repairs): clipboard suggestion lifecycle + selective backup — JVM tests; device pending
+
+- Review 1: late async dictionary results now go through `composeStrip()`, so
+  the clipboard chip (text or image) still takes the first slot and is never
+  hidden by a background suggestion update.
+- Review 2: `currentClipboardSuggestion()` is a pure read. Consumption moved
+  to verified paste or explicit dismiss (`markClipboardSuggestionConsumed`,
+  persisted `consumed_chip_keys`).
+- Review 3: clipboard suggestion supports text and image, short preview
+  (`ClipboardSuggestionPolicy.previewText`), an explicit X dismiss control,
+  disappearance only after verified paste/dismiss, and no re-offer of the same
+  consumed content. Still NOT device-verified.
+- Review 4: `allowBackup=false` replaced by selective backup rules
+  (`res/xml/backup_rules.xml`, `res/xml/data_extraction_rules.xml`): only
+  settings back up; clipboard, snippets, images, lexicon and learned word
+  pairs are excluded. Documented in `docs/engineering/BACKUP_POLICY.md`.
+- Tests: 169/169 JVM green (new `ClipboardSuggestionPolicyTest`). NOT VERIFIED ON DEVICE.

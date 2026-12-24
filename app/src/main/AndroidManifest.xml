@@ -17,11 +17,14 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
-    <!-- Clipboard contents, saved snippets and the personal lexicon are
-         device-local private data. They must never enter cloud/ADB backups. -->
+    <!-- Selective backup: only non-sensitive settings may leave the device.
+         Clipboard, snippets, images, personal lexicon and learned word pairs
+         are excluded in @xml/backup_rules and @xml/data_extraction_rules.
+         See docs/engineering/BACKUP_POLICY.md. -->
     <application
-        android:allowBackup="false"
-        android:fullBackupContent="false"
+        android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="MOZERA Keyboard"
         android:roundIcon="@mipmap/ic_launcher"

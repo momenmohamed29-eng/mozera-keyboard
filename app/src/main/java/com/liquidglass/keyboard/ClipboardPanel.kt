@@ -106,7 +106,8 @@ import java.io.FileOutputStream
         clipboardChipActive = true
         clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
         clipboardChipImageName = null
-        clipboardChipConsumed = false
+        // New copy event: refresh the strip so the clipboard chip appears.
+        handler.post { updateSmartSuggestions() }
         if (isClipboardPanelVisible) {
             needsInputViewRefresh = true
             handler.post {
@@ -966,7 +967,7 @@ import java.io.FileOutputStream
     } catch (t: Throwable) { null }
 
     /** Insert a stored clipboard image into the focused field (FileProvider URI + commitContent). */
-    internal fun LiquidGlassImeService.insertClipboardImage(file: java.io.File) {
+    internal fun LiquidGlassImeService.insertClipboardImage(file: java.io.File): Boolean {
         try {
             val uri = androidx.core.content.FileProvider.getUriForFile(
                 this, "$packageName.fileprovider", file
@@ -982,8 +983,10 @@ import java.io.FileOutputStream
                 clipboardChipActive = false
                 clipboardChipImageName = null
             } else showToolbarMessage("التطبيق لا يدعم إدراج الصور مباشرة.")
+            return inserted
         } catch (t: Throwable) {
             showToolbarMessage("تعذر إدراج الصورة.")
+            return false
         }
     }
 
@@ -1053,6 +1056,7 @@ import java.io.FileOutputStream
             clipboardChipActive = true
             clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
             clipboardChipImageName = file.name
+            handler.post { updateSmartSuggestions() }
             if (showFeedback) showToolbarMessage("تم استيراد الصورة إلى الحافظة الذكية")
             true
         } catch (error: Exception) {
@@ -1064,26 +1068,26 @@ import java.io.FileOutputStream
         }
     }
 
-    internal fun LiquidGlassImeService.insertClipboardImage(fileName: String) {
+    internal fun LiquidGlassImeService.insertClipboardImage(fileName: String): Boolean {
         if (isSensitiveEditor()) {
             showToolbarMessage("إدراج الصور متوقف داخل الحقول الحساسة.")
-            return
+            return false
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) {
             showToolbarMessage("إدراج الصور يحتاج Android 7.1 أو أحدث.")
-            return
+            return false
         }
         val imageFile = File(File(filesDir, "clipboard-images"), fileName)
         if (!imageFile.exists()) {
             showToolbarMessage("ملف الصورة لم يعد موجودًا. أعد إضافته إلى الحافظة.")
-            return
+            return false
         }
         val supported = currentInputEditorInfo?.contentMimeTypes?.any {
             it == "image/*" || it.startsWith("image/")
         } == true
         if (!supported) {
             showToolbarMessage("التطبيق المفتوح لا يدعم استقبال الصور من لوحة المفاتيح.")
-            return
+            return false
         }
         try {
             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", imageFile)
@@ -1102,8 +1106,10 @@ import java.io.FileOutputStream
                 Bundle()
             ) == true
             if (!accepted) showToolbarMessage("التطبيق رفض إدراج الصورة.")
+            return accepted
         } catch (error: Exception) {
             showToolbarMessage("تعذر إدراج الصورة: " + (error.localizedMessage ?: "خطأ غير معروف"))
+            return false
         }
     }
 
