@@ -1258,7 +1258,7 @@ import java.io.FileOutputStream
                     .commit()
                 if (committed) {
                     file.delete()
-                    reconciled.orphanFiles.forEach { File(directory, it).delete() }
+                    cleanupClipboardOrphans(directory, reconciled.orphanFiles)
                 }
                 clipboardThumbnailCache.remove(thumbKey)
             }
@@ -1320,7 +1320,7 @@ import java.io.FileOutputStream
                     tmp.delete()
                     temp = null
                     if (!persistReconciledImageState(prefs, reconciled)) return false
-                    reconciled.orphanFiles.forEach { File(directory, it).delete() }
+                    cleanupClipboardOrphans(directory, reconciled.orphanFiles)
                     return true
                 }
                 val extension = ClipboardImagePolicy.extensionForMime(detectedMime)
@@ -1357,7 +1357,7 @@ import java.io.FileOutputStream
                 }
                 destination = null
                 evicted.forEach { File(directory, it).delete() }
-                reconciled.orphanFiles.forEach { if (it != finalFile.name) File(directory, it).delete() }
+                cleanupClipboardOrphans(directory, reconciled.orphanFiles)
                 clipboardThumbnailCache.remove(ClipboardThumbnailCachePolicy.key(finalFile.name, finalFile.length(), finalFile.lastModified()))
                 handler.post {
                     clipboardChipActive = true

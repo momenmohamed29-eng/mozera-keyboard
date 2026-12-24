@@ -1037,7 +1037,7 @@ class MainActivity : AppCompatActivity() {
                         .putStringSet("image_hash_bindings", ClipboardImageHashPolicy.encodeBindings(reconciled.bindings))
                         .putStringSet("image_hashes", reconciled.hashes)
                         .apply()
-                    reconciled.orphanFiles.forEach { File(imageDirectory, it).delete() }
+                    cleanupClipboardOrphans(imageDirectory, reconciled.orphanFiles)
                     return null
                 }
                 val extension = ClipboardImagePolicy.extensionForMime(detectedMime)
@@ -1068,7 +1068,7 @@ class MainActivity : AppCompatActivity() {
                     return "تعذر حفظ بيانات الصورة"
                 }
                 evicted.forEach { File(imageDirectory, it).delete() }
-                reconciled.orphanFiles.forEach { if (it != imageFile.name) File(imageDirectory, it).delete() }
+                cleanupClipboardOrphans(imageDirectory, reconciled.orphanFiles)
                 null
             }
         } catch (error: Exception) {

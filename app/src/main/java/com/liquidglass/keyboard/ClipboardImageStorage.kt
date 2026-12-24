@@ -142,3 +142,18 @@ internal fun reconcileClipboardImages(
     }.toMap()
     return ClipboardImageHashPolicy.reconcile(storedImages, existing, actualHashes)
 }
+
+/**
+ * Deletes orphan files reported by [reconcileClipboardImages] after the
+ * reconciled state has been committed. Non-regular entries (for example a
+ * broken directory or an already-missing file) are skipped safely. Returns the
+ * number of files actually deleted.
+ */
+internal fun cleanupClipboardOrphans(directory: File, orphanFiles: Set<String>): Int {
+    var deleted = 0
+    for (name in orphanFiles) {
+        val file = File(directory, name)
+        if (file.isFile && runCatching { file.delete() }.getOrDefault(false)) deleted++
+    }
+    return deleted
+}
