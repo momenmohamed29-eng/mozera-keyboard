@@ -216,6 +216,12 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Build/lint/tests: testDebugUnitTest 237 tests / 0 failures; lintDebug 0 errors; compileDebugSources success; assembleDebug success.
 - NOT VERIFIED ON DEVICE (Honor 400 Pro not available in the workspace).
 
+### 2026-12-24 — v35.3 (branch freebuff/mozera-repairs): critical corrections to screenshot retry + thumbnail consistency — JVM tests; device pending
+
+- Screenshot retry: two-phase flow (retry failed items independently, then scan new). Failed entries encoded "ms:id:attempts"; abandoned after 3 attempts; deterministic overflow eviction (most attempts, then smallest ms/id); no random discard; cursor advances only on success; budgets bounded; per-item persist. Tested: 274 JVM tests.
+- Thumbnail: chip path revalidates before display; invalid cache entries removed; valid low-variation/white preserved; stale binding guard.
+- Insertion audit: sensitive guard in both overloads; atomic ConcurrentSet; commitContent not claimed as consumption.
+
 ### 2026-12-24 — v35.2 (branch freebuff/mozera-repairs): complete clipboard reliability production fixes — JVM tests; device pending
 
 - White/blank thumbnails: added ClipboardThumbnailDecodePolicy (valid = non-recycled, positive dimensions); decode results validated before cache/bind in panel and chip; invalid decode shows broken placeholder; valid low-variation (incl. all-white) images preserved; recycled/stale entries evicted; stale tile binding guard strengthened. isUniformBitmap intentionally not used in display path.

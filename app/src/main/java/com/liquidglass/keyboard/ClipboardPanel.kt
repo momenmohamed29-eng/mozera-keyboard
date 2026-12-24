@@ -998,10 +998,6 @@ import java.io.FileOutputStream
         if (!ScreenshotImportPolicy.shouldRun(KeyboardPrefs.isScreenshotImportEnabled(this), hasScreenshotPermission())) return
         try {
             val clipPrefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
-            val cursorMs = clipPrefs.getLong("last_screenshot_import", 0L)
-            val cursorId = clipPrefs.getLong("last_screenshot_import_id", 0L)
-            val failedRaw = clipPrefs.getStringSet("screenshot_failed_imports", emptySet()) ?: emptySet()
-            val failedSet = failedRaw.toMutableSet()
             val uri = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
             val pathColumn = if (modern) {
@@ -1018,15 +1014,68 @@ import java.io.FileOutputStream
             val selection = "$pathColumn LIKE ? OR $pathColumn LIKE ?"
             val args = arrayOf("%Screenshot%", "%screenshot%")
             val sort = "${android.provider.MediaStore.Images.Media.DATE_ADDED} DESC, ${android.provider.MediaStore.Images.Media._ID} DESC"
-            var cursorMsVar = cursorMs
-            var cursorIdVar = cursorId
+
+            var cursorMsVar = clipPrefs.getLong("last_screenshot_import", 0L)
+            var cursorIdVar = clipPrefs.getLong("last_screenshot_import_id", 0L)
+            val failedRaw = clipPrefs.getStringSet("screenshot_failed_imports", emptySet()) ?: emptySet()
+            val failedSet = failedRaw.toMutableSet()
             var importedCount = 0
+
+            fun persist() {
+                clipPrefs.edit()
+                    .putLong("last_screenshot_import", cursorMsVar)
+                    .putLong("last_screenshot_import_id", cursorIdVar)
+                    .putStringSet("screenshot_failed_imports", failedSet)
+                    .apply()
+            }
+
+            fun addFailed(ms: Long, id: Long, attempts: Int) {
+                val entry = ScreenshotImportPolicy.failedEntry(ms, id, attempts)
+                // remove any older entry for same item
+                failedSet.removeAll { ScreenshotImportPolicy.parseFailedEntry(it)?.let { t -> t.first == ms && t.second == id } == true }
+                val cand = ScreenshotImportPolicy.overflowCandidate(failedSet + entry)
+                if (cand != null && cand != entry) failedSet.remove(cand)
+                failedSet.add(entry)
+            }
+
+            // Phase 1: retry previously failed items independently of cursor.
+            val retryList = failedSet.mapNotNull { ScreenshotImportPolicy.parseFailedEntry(it) }
+                .sortedBy { it.first } // deterministic
+            var retried = 0
+            for ((ms, id, attempts) in retryList) {
+                if (!ScreenshotImportPolicy.withinRetryBudget(retried) ||
+                    !ScreenshotImportPolicy.withinImportBudget(importedCount)) break
+                if (ScreenshotImportPolicy.shouldAbandon(attempts)) {
+                    failedSet.remove(ScreenshotImportPolicy.failedEntry(ms, id, attempts))
+                    persist()
+                    continue
+                }
+                val imageUri = android.content.ContentUris.withAppendedId(uri, id)
+                val saved = runCatching {
+                    saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
+                }.getOrDefault(false)
+                retried++
+                importedCount++
+                if (saved) {
+                    failedSet.remove(ScreenshotImportPolicy.failedEntry(ms, id, attempts))
+                    if (ScreenshotImportPolicy.compareCursor(ms, id, cursorMsVar, cursorIdVar) > 0) {
+                        cursorMsVar = ms
+                        cursorIdVar = id
+                    }
+                } else {
+                    addFailed(ms, id, attempts + 1)
+                    importedCount-- // a failed retry does not count as imported
+                }
+                persist()
+            }
+
+            // Phase 2: scan new items newer than cursor.
+            var scanned = 0
             contentResolver.query(uri, projection, selection, args, sort)?.use { cursor ->
                 val dateIndex = cursor.getColumnIndexOrThrow(
                     android.provider.MediaStore.Images.Media.DATE_ADDED
                 )
                 val idIndex = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Images.Media._ID)
-                var scanned = 0
                 while (cursor.moveToNext() &&
                     ScreenshotImportPolicy.withinScanBudget(scanned) &&
                     ScreenshotImportPolicy.withinImportBudget(importedCount)
@@ -1034,33 +1083,24 @@ import java.io.FileOutputStream
                     scanned++
                     val dateAdded = cursor.getLong(dateIndex) * 1000L
                     val id = cursor.getLong(idIndex)
-                    val key = "$dateAdded:$id"
-                    val inFailed = key in failedSet
-                    if (!ScreenshotImportPolicy.shouldProcess(dateAdded, id, cursorMsVar, cursorIdVar, inFailed)) break
+                    // skip items already handled in retry phase
+                    val alreadyFailed = failedSet.any { ScreenshotImportPolicy.parseFailedEntry(it)?.let { t -> t.first == dateAdded && t.second == id } == true }
+                    if (alreadyFailed) continue
+                    if (!ScreenshotImportPolicy.shouldProcessNewer(dateAdded, id, cursorMsVar, cursorIdVar)) break
                     val imageUri = android.content.ContentUris.withAppendedId(uri, id)
                     val saved = runCatching {
                         saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
                     }.getOrDefault(false)
                     if (saved) {
                         importedCount++
-                        failedSet.remove(key)
                         if (ScreenshotImportPolicy.compareCursor(dateAdded, id, cursorMsVar, cursorIdVar) > 0) {
                             cursorMsVar = dateAdded
                             cursorIdVar = id
                         }
                     } else {
-                        failedSet.add(key)
-                        if (failedSet.size > ScreenshotImportPolicy.MAX_FAILED_SET_SIZE) {
-                            // Evict an arbitrary oldest entry to cap size.
-                            failedSet.remove(failedSet.firstOrNull())
-                        }
+                        addFailed(dateAdded, id, 1)
                     }
-                    // Persist per item so a crash mid-scan does not lose progress.
-                    clipPrefs.edit()
-                        .putLong("last_screenshot_import", cursorMsVar)
-                        .putLong("last_screenshot_import_id", cursorIdVar)
-                        .putStringSet("screenshot_failed_imports", failedSet)
-                        .apply()
+                    persist()
                 }
             }
         } catch (t: Throwable) { /* gallery unreadable: keep keyboard alive */ }

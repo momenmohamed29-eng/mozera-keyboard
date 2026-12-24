@@ -1529,10 +1529,15 @@ class LiquidGlassImeService : InputMethodService() {
                     if (clipboardChipThumbnailRequested == imageName) {
                         clipboardChipThumbnailRequested = null
                     }
-                } else if (clipboardChipImageName == imageName) {
+                } else if (ClipboardThumbnailDecodePolicy.isValid(bm) && clipboardChipImageName == imageName) {
                     clipboardChipThumbnail = bm
                     clipboardChipThumbnailName = imageName
                     updateSmartSuggestions()
+                } else if (bm != null && !ClipboardThumbnailDecodePolicy.isValid(bm)) {
+                    clipboardThumbnailCache.remove(thumbKey)
+                    if (clipboardChipThumbnailRequested == imageName) {
+                        clipboardChipThumbnailRequested = null
+                    }
                 }
             }
         }
