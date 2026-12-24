@@ -12,10 +12,13 @@ package com.liquidglass.keyboard
  *    image references it, so two retained entries sharing one hash never lose
  *    deduplication when one of them is deleted.
  *
- * Recovery: [reconcile] intersects the stored collection with files on disk,
- * drops malformed or dangling bindings, recomputes hashes from retained images
- * only, and reports orphan files (including leftover temp files) so interrupted
- * cleanup or partially persisted state is repaired instead of skipping imports.
+ * Recovery: [reconcile] intersects the stored collection with files on disk and
+ * rebuilds bindings only from hashes recomputed from the actual retained file
+ * content (size + SHA-256). Stored bindings are never trusted, so stale hashes,
+ * wrong sizes and modified files are repaired. Malformed or unreadable entries
+ * are dropped, and orphan files (including leftover temp files) are reported
+ * so interrupted cleanup or partially persisted state is repaired instead of
+ * skipping imports. Reconciliation is idempotent.
  */
 object ClipboardImageHashPolicy {
     private const val SEPARATOR = "|"
@@ -58,6 +61,11 @@ object ClipboardImageHashPolicy {
         return out
     }
 
+    private val dedupeKeyPattern = Regex("^[1-9][0-9]*:[0-9a-f]{64}$")
+
+    /** True only for a well-formed "size:sha256" key produced from a real file. */
+    fun isValidDedupeKey(key: String?): Boolean = key != null && dedupeKeyPattern.matches(key)
+
     fun activeHashes(images: Set<String>, bindings: Map<String, String>): Set<String> =
         images.mapNotNull { bindings[it] }.toSet()
 
@@ -70,21 +78,19 @@ object ClipboardImageHashPolicy {
     /**
      * Reconciles persisted state with the files that really exist.
      *
-     * [computedHashes] carries keys computed from file content for retained
-     * images that have no stored binding (legacy state or partially persisted
-     * writes). Images whose key cannot be established are not retained.
+     * [actualHashes] carries keys recomputed from the real retained file
+     * content and size. Stored bindings are intentionally not accepted as
+     * input: a filename that exists is not proof that an old binding is still
+     * valid. Images whose actual key is missing or malformed are not retained.
      */
     fun reconcile(
         storedImages: Set<String>,
         existingFiles: Set<String>,
-        storedBindings: Map<String, String>,
-        computedHashes: Map<String, String> = emptyMap()
+        actualHashes: Map<String, String>
     ): ReconciledState {
         val bindings = linkedMapOf<String, String>()
         for (name in storedImages.filter { it in existingFiles }.sorted()) {
-            val key = storedBindings[name]?.takeIf { it.isNotBlank() }
-                ?: computedHashes[name]?.takeIf { it.isNotBlank() }
-                ?: continue
+            val key = actualHashes[name]?.takeIf { isValidDedupeKey(it) } ?: continue
             bindings[name] = key
         }
         val retained = bindings.keys.toSet()

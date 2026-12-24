@@ -42,23 +42,103 @@ internal fun clipboardFileDedupeKey(file: File): String? = runCatching {
     )
 }.getOrNull()
 
+/** Random-access byte source backed by a file; must be closed with `use`. */
+private class FileClipboardImageByteSource(file: File) :
+    ClipboardImageByteSource, java.io.Closeable {
+    private val raf = java.io.RandomAccessFile(file, "r")
+    override val size: Long = raf.length()
+
+    override fun read(offset: Long, length: Int): ByteArray? {
+        if (offset < 0L || length < 0 || offset > size || length.toLong() > size - offset) return null
+        val buffer = ByteArray(length)
+        return try {
+            raf.seek(offset)
+            raf.readFully(buffer)
+            buffer
+        } catch (error: Exception) {
+            null
+        }
+    }
+
+    override fun close() {
+        runCatching { raf.close() }
+    }
+}
+
+private fun validateStructureOnFile(file: File, mime: String): Boolean = runCatching {
+    FileClipboardImageByteSource(file).use { source ->
+        ClipboardImageValidationPolicy.validateStructure(mime, source)
+    }
+}.getOrDefault(false)
+
+/**
+ * Validates an imported image file before it enters the clipboard store.
+ *
+ * 1. File size, content-detected MIME type, and supported-format check.
+ * 2. Streaming container structure check (truncation, CRC, sizes, limits).
+ * 3. Bounds-only BitmapFactory pass for real dimensions and decode limits.
+ * 4. Real bounded BitmapFactory decode (sampled preview) with the temporary
+ *    Bitmap always recycled in a finally block.
+ *
+ * Returns the detected MIME type on success or null on any failure. Must be
+ * called on a background executor: it reads and decodes file content.
+ */
+internal fun validateClipboardImageFile(file: File): String? {
+    if (!file.isFile || file.length() <= 0L) return null
+    if (!ClipboardImagePolicy.isWithinSizeLimit(file.length())) return null
+    val mime = ClipboardImageFormatPolicy.detect(readClipboardImageHeader(file)) ?: return null
+    if (!ClipboardImagePolicy.isSupportedImageMime(mime)) return null
+    if (!validateStructureOnFile(file, mime)) return null
+    return try {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val width = bounds.outWidth
+        val height = bounds.outHeight
+        if (!ClipboardImageValidationPolicy.isWithinDecodeLimits(width, height)) return null
+        val sample = ClipboardImageValidationPolicy.decodeSampleSize(width, height)
+        val options = android.graphics.BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+        }
+        val decoded = runCatching {
+            android.graphics.BitmapFactory.decodeFile(file.absolutePath, options)
+        }.getOrNull()
+        ClipboardImageValidationPolicy.withTemporaryDecodedResource(
+            resource = decoded,
+            release = { bitmap -> bitmap.recycle() }
+        ) { bitmap ->
+            if (bitmap == null || bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+                null
+            } else {
+                mime
+            }
+        }
+    } catch (t: Throwable) {
+        null
+    }
+}
+
 /**
  * Reconciles stored image state with the directory contents. [excludeNames]
  * hides files that belong to the current operation (for example the temp file
  * being written) so they are never treated as orphans.
+ *
+ * Stored bindings are never trusted: every retained file is hashed again from
+ * its actual bytes and size, so a stale binding or changed file content is
+ * repaired. Unreadable files are dropped from the retained set and reported as
+ * orphans for cleanup.
  */
 internal fun reconcileClipboardImages(
     directory: File,
     storedImages: Set<String>,
-    storedBindingsRaw: Set<String>?,
     excludeNames: Set<String> = emptySet()
 ): ClipboardImageHashPolicy.ReconciledState {
     val existing = (directory.list()?.toSet() ?: emptySet()) - excludeNames
-    val storedBindings = ClipboardImageHashPolicy.parseBindings(storedBindingsRaw)
     val retainedExisting = storedImages.intersect(existing)
-    val missingBindings = retainedExisting.filter { it !in storedBindings.keys }
-    val computed = missingBindings.mapNotNull { name ->
-        clipboardFileDedupeKey(File(directory, name))?.let { name to it }
+    val actualHashes = retainedExisting.mapNotNull { name ->
+        clipboardFileDedupeKey(File(directory, name))
+            ?.takeIf { ClipboardImageHashPolicy.isValidDedupeKey(it) }
+            ?.let { name to it }
     }.toMap()
-    return ClipboardImageHashPolicy.reconcile(storedImages, existing, storedBindings, computed)
+    return ClipboardImageHashPolicy.reconcile(storedImages, existing, actualHashes)
 }

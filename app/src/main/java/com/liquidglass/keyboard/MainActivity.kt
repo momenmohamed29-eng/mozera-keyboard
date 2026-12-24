@@ -1014,19 +1014,13 @@ class MainActivity : AppCompatActivity() {
                     tempFile.delete()
                     return error.localizedMessage ?: "تعذر قراءة الصورة"
                 }
-                // Actual format comes from content bytes, never from resolver
+                // Actual format and integrity come from validated file content
+                // (structure check + bounded real decode), never from resolver
                 // metadata or a filename extension.
-                val detectedMime = ClipboardImageFormatPolicy.detect(readClipboardImageHeader(tempFile))
-                if (detectedMime == null || !ClipboardImagePolicy.isSupportedImageMime(detectedMime)) {
+                val detectedMime = validateClipboardImageFile(tempFile)
+                if (detectedMime == null) {
                     tempFile.delete()
-                    return "صيغة الصورة غير مدعومة"
-                }
-                // Real pixel decode probe: corrupt or unsupported files never enter the grid.
-                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                android.graphics.BitmapFactory.decodeFile(tempFile.absolutePath, bounds)
-                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                    tempFile.delete()
-                    return "تعذر فك ترميز الصورة"
+                    return "صيغة الصورة غير مدعومة أو البيانات تالفة"
                 }
                 val hash = digest.digest().joinToString("") { "%02x".format(it) }
                 val dedupeKey = ClipboardImagePolicy.dedupeKey(tempFile.length(), hash)
@@ -1034,7 +1028,6 @@ class MainActivity : AppCompatActivity() {
                 val reconciled = reconcileClipboardImages(
                     imageDirectory,
                     storedImages,
-                    prefs.getStringSet("image_hash_bindings", emptySet()),
                     excludeNames = setOf(tempFile.name)
                 )
                 if (ClipboardImageHashPolicy.isDuplicate(dedupeKey, reconciled)) {

@@ -1244,7 +1244,6 @@ import java.io.FileOutputStream
                 val reconciled = reconcileClipboardImages(
                     directory,
                     storedImages,
-                    prefs.getStringSet("image_hash_bindings", emptySet()),
                     excludeNames = setOf(name)
                 )
                 val remaining = ClipboardImageHashPolicy.remove(reconciled.asState(), setOf(name))
@@ -1301,25 +1300,17 @@ import java.io.FileOutputStream
                     }
                 } ?: throw IllegalStateException("تعذر قراءة الصورة المنسوخة")
                 if (tmp.length() == 0L) throw IllegalStateException("ملف الصورة فارغ")
-                // Actual format comes from content bytes, never from resolver
-                // metadata or a filename extension.
-                val detectedMime = ClipboardImageFormatPolicy.detect(readClipboardImageHeader(tmp))
-                if (detectedMime == null || !ClipboardImagePolicy.isSupportedImageMime(detectedMime)) {
-                    throw IllegalArgumentException("صيغة الصورة غير مدعومة")
-                }
+                // Actual format and integrity come from validated file content
+                // (structure check + bounded real decode), never from metadata
+                // or a filename extension.
+                val detectedMime = validateClipboardImageFile(tmp)
+                    ?: throw IllegalArgumentException("صيغة الصورة غير مدعومة أو البيانات تالفة")
                 val hash = digest.digest().joinToString("") { "%02x".format(it) }
                 val dedupeKey = ClipboardImagePolicy.dedupeKey(tmp.length(), hash)
-                // Probe the saved pixels: a blank/unreadable source must never
-                // enter the grid (this produced the solid white tiles).
-                val probe = decodeSampledBitmap(tmp.absolutePath, 96, 96)
-                if (probe == null) {
-                    throw IllegalStateException("تعذر قراءة الصورة المنسوخة")
-                }
                 val storedImages = prefs.getStringSet("images", emptySet()) ?: emptySet()
                 val reconciled = reconcileClipboardImages(
                     directory,
                     storedImages,
-                    prefs.getStringSet("image_hash_bindings", emptySet()),
                     excludeNames = setOf(tmp.name)
                 )
                 // Content-hash deduplication always applies, including forced

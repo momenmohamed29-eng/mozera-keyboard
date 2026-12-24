@@ -6,6 +6,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ClipboardImageHashPolicyTest {
+    private fun hex(seed: Char): String = seed.toString().repeat(64)
+
+    private fun key(size: Long, seed: Char): String = ClipboardImagePolicy.dedupeKey(size, hex(seed))
+
     private fun state(images: Set<String>, bindings: Map<String, String>) =
         ClipboardImageHashPolicy.ImageHashState(
             images,
@@ -15,7 +19,7 @@ class ClipboardImageHashPolicyTest {
 
     @Test
     fun deletedImageCanBeImportedAgain() {
-        val key = ClipboardImagePolicy.dedupeKey(100L, "abc")
+        val key = key(100L, 'a')
         // Import once.
         val imported = ClipboardImageHashPolicy.add(emptySet(), emptyMap(), "mozera_1.png", key)
         assertTrue(ClipboardImageHashPolicy.isDuplicate(key, imported))
@@ -65,7 +69,7 @@ class ClipboardImageHashPolicyTest {
 
     @Test
     fun sharedHashIsRemovedOnlyWithItsLastRetainedImage() {
-        val key = ClipboardImagePolicy.dedupeKey(100L, "abc")
+        val key = key(100L, 'a')
         val bindings = mapOf("a.png" to key, "b.png" to key)
         val shared = state(setOf("a.png", "b.png"), bindings)
         assertEquals(setOf(key), shared.hashes)
@@ -85,48 +89,205 @@ class ClipboardImageHashPolicyTest {
     }
 
     @Test
-    fun interruptedCleanupIsRecoveredSafely() {
-        val staleKey = ClipboardImagePolicy.dedupeKey(100L, "aaa")
-        val liveKey = ClipboardImagePolicy.dedupeKey(200L, "bbb")
-        // Crash after prefs commit but before deleting the evicted file, and
-        // another crash where an image disappeared from disk without prefs
-        // being updated.
+    fun existingCorrectBindingIsPreserved() {
+        val actual = key(200L, 'b')
+        val reconciled = ClipboardImageHashPolicy.reconcile(
+            storedImages = setOf("live.png"),
+            existingFiles = setOf("live.png"),
+            actualHashes = mapOf("live.png" to actual)
+        )
+        assertEquals(setOf("live.png"), reconciled.images)
+        assertEquals(mapOf("live.png" to actual), reconciled.bindings)
+        assertEquals(setOf(actual), reconciled.hashes)
+        assertTrue(reconciled.orphanFiles.isEmpty())
+        assertTrue(ClipboardImageHashPolicy.isDuplicate(actual, reconciled))
+    }
+
+    @Test
+    fun staleHashBindingIsRepairedFromActualFileHash() {
+        val stale = key(100L, 'a')
+        val actual = key(100L, 'b')
+        // Persisted state still carries the old binding entry; reconcile only
+        // accepts hashes recomputed from the real retained file.
+        val persistedBindings = ClipboardImageHashPolicy.parseBindings(
+            ClipboardImageHashPolicy.encodeBindings(mapOf("photo.png" to stale))
+        )
+        assertEquals(mapOf("photo.png" to stale), persistedBindings)
+        val reconciled = ClipboardImageHashPolicy.reconcile(
+            storedImages = setOf("photo.png"),
+            existingFiles = setOf("photo.png"),
+            actualHashes = mapOf("photo.png" to actual)
+        )
+        assertEquals(mapOf("photo.png" to actual), reconciled.bindings)
+        assertEquals(setOf(actual), reconciled.hashes)
+        assertFalse(stale in reconciled.hashes)
+        assertFalse(ClipboardImageHashPolicy.isDuplicate(stale, reconciled))
+        assertTrue(ClipboardImageHashPolicy.isDuplicate(actual, reconciled))
+    }
+
+    @Test
+    fun bindingWithIncorrectFileSizeIsReplaced() {
+        // Same SHA-256 but the persisted key claimed a different file size.
+        val wrongSize = ClipboardImagePolicy.dedupeKey(999L, hex('c'))
+        val actual = ClipboardImagePolicy.dedupeKey(321L, hex('c'))
+        assertTrue(wrongSize != actual)
+        val reconciled = ClipboardImageHashPolicy.reconcile(
+            storedImages = setOf("sized.png"),
+            existingFiles = setOf("sized.png"),
+            actualHashes = mapOf("sized.png" to actual)
+        )
+        assertEquals(setOf(actual), reconciled.hashes)
+        assertFalse(wrongSize in reconciled.hashes)
+        assertEquals(mapOf("sized.png" to actual), reconciled.bindings)
+    }
+
+    @Test
+    fun modifiedFileWithUnchangedFilenameGetsNewHashAndOldKeyIsImportable() {
+        val oldKey = key(100L, 'a')
+        val newKey = key(120L, 'd')
+        val first = ClipboardImageHashPolicy.reconcile(
+            storedImages = setOf("same_name.png"),
+            existingFiles = setOf("same_name.png"),
+            actualHashes = mapOf("same_name.png" to oldKey)
+        )
+        assertEquals(setOf(oldKey), first.hashes)
+
+        // File content changed but kept the same filename.
+        val second = ClipboardImageHashPolicy.reconcile(
+            storedImages = setOf("same_name.png"),
+            existingFiles = setOf("same_name.png"),
+            actualHashes = mapOf("same_name.png" to newKey)
+        )
+        assertEquals(setOf(newKey), second.hashes)
+        assertFalse(oldKey in second.hashes)
+        assertTrue(ClipboardImageHashPolicy.isDuplicate(newKey, second))
+        assertFalse(ClipboardImageHashPolicy.isDuplicate(oldKey, second))
+    }
+
+    @Test
+    fun missingRetainedFileIsDroppedWithItsHash() {
+        val goneKey = key(100L, 'a')
+        val liveKey = key(200L, 'b')
         val reconciled = ClipboardImageHashPolicy.reconcile(
             storedImages = setOf("gone.png", "live.png"),
             existingFiles = setOf("live.png", "orphan.png", "mozera_1.tmp"),
-            storedBindings = mapOf("gone.png" to staleKey, "live.png" to liveKey)
+            actualHashes = mapOf("gone.png" to goneKey, "live.png" to liveKey)
         )
         assertEquals(setOf("live.png"), reconciled.images)
         assertEquals(mapOf("live.png" to liveKey), reconciled.bindings)
         assertEquals(setOf(liveKey), reconciled.hashes)
-        assertFalse(staleKey in reconciled.hashes)
-        assertFalse(ClipboardImageHashPolicy.isDuplicate(staleKey, reconciled))
+        assertFalse(goneKey in reconciled.hashes)
+        assertFalse(ClipboardImageHashPolicy.isDuplicate(goneKey, reconciled))
+        // Missing file is not on disk, so only real orphan files are reported.
         assertEquals(setOf("orphan.png", "mozera_1.tmp"), reconciled.orphanFiles)
     }
 
     @Test
-    fun interruptedPersistenceRecomputesMissingBindingAndDropsUnreadableImage() {
-        val computedKey = ClipboardImagePolicy.dedupeKey(300L, "ccc")
+    fun twoRetainedFilesSharingContentHashKeepSharedKey() {
+        val sharedKey = key(100L, 'e')
         val reconciled = ClipboardImageHashPolicy.reconcile(
-            storedImages = setOf("legacy.png", "broken.png"),
-            existingFiles = setOf("legacy.png", "broken.png"),
-            storedBindings = mapOf("broken.png" to ""),
-            computedHashes = mapOf("legacy.png" to computedKey)
+            storedImages = setOf("copy_a.png", "copy_b.png"),
+            existingFiles = setOf("copy_a.png", "copy_b.png"),
+            actualHashes = mapOf("copy_a.png" to sharedKey, "copy_b.png" to sharedKey)
+        )
+        assertEquals(setOf("copy_a.png", "copy_b.png"), reconciled.images)
+        assertEquals(2, reconciled.bindings.size)
+        assertEquals(setOf(sharedKey), reconciled.hashes)
+        assertTrue(ClipboardImageHashPolicy.isDuplicate(sharedKey, reconciled))
+
+        val afterOne = ClipboardImageHashPolicy.remove(reconciled.asState(), setOf("copy_a.png"))
+        assertEquals(setOf("copy_b.png"), afterOne.images)
+        assertTrue(sharedKey in afterOne.hashes)
+        assertTrue(ClipboardImageHashPolicy.isDuplicate(sharedKey, afterOne))
+
+        val afterBoth = ClipboardImageHashPolicy.remove(afterOne, setOf("copy_b.png"))
+        assertTrue(afterBoth.hashes.isEmpty())
+        assertFalse(ClipboardImageHashPolicy.isDuplicate(sharedKey, afterBoth))
+    }
+
+    @Test
+    fun repeatedReconciliationIsIdempotent() {
+        val keyA = key(100L, 'a')
+        val keyB = key(200L, 'b')
+        val stored = setOf("a.png", "b.png", "missing.png")
+        val existing = setOf("a.png", "b.png", "orphan.png")
+        val actual = mapOf("a.png" to keyA, "b.png" to keyB)
+        val first = ClipboardImageHashPolicy.reconcile(stored, existing, actual)
+
+        // Re-run with the exact state that the first run persisted.
+        val second = ClipboardImageHashPolicy.reconcile(first.images, existing, actual)
+        assertEquals(first, second)
+        // Bindings round-trip through persistence unchanged.
+        assertEquals(
+            first.bindings,
+            ClipboardImageHashPolicy.parseBindings(ClipboardImageHashPolicy.encodeBindings(first.bindings))
+        )
+        // Third run with the persisted bindings as stored names also matches.
+        val third = ClipboardImageHashPolicy.reconcile(second.images, existing, actual)
+        assertEquals(first, third)
+    }
+
+    @Test
+    fun interruptedCleanupAndRecoveryHandlesStaleBindingsAndOrphans() {
+        val staleKey = key(100L, 'a')
+        val liveKey = key(200L, 'b')
+        val reconciled = ClipboardImageHashPolicy.reconcile(
+            storedImages = setOf("gone.png", "live.png"),
+            existingFiles = setOf("live.png", "orphan.png", "mozera_1.tmp"),
+            actualHashes = mapOf("gone.png" to staleKey, "live.png" to liveKey)
+        )
+        assertEquals(setOf("live.png"), reconciled.images)
+        assertEquals(setOf(liveKey), reconciled.hashes)
+        assertEquals(setOf("orphan.png", "mozera_1.tmp"), reconciled.orphanFiles)
+
+        // After orphan deletion and a second reconcile, nothing changes.
+        val afterCleanup = ClipboardImageHashPolicy.reconcile(
+            reconciled.images,
+            setOf("live.png"),
+            mapOf("live.png" to liveKey)
+        )
+        assertEquals(setOf("live.png"), afterCleanup.images)
+        assertEquals(setOf(liveKey), afterCleanup.hashes)
+        assertTrue(afterCleanup.orphanFiles.isEmpty())
+
+        // Deleted image content is importable again after reconciliation.
+        val imported = ClipboardImageHashPolicy.add(
+            afterCleanup.images, afterCleanup.bindings, "new.png", staleKey
+        )
+        assertTrue(ClipboardImageHashPolicy.isDuplicate(staleKey, imported))
+    }
+
+    @Test
+    fun unreadableOrMalformedActualHashDropsImageSafely() {
+        val validKey = key(300L, 'c')
+        val reconciled = ClipboardImageHashPolicy.reconcile(
+            storedImages = setOf("legacy.png", "broken.png", "garbage.png"),
+            existingFiles = setOf("legacy.png", "broken.png", "garbage.png"),
+            actualHashes = mapOf(
+                "legacy.png" to validKey,
+                // broken.png unreadable: missing actual hash
+                "garbage.png" to "not-a-valid-key"
+            )
         )
         assertEquals(setOf("legacy.png"), reconciled.images)
-        assertEquals(setOf(computedKey), reconciled.hashes)
+        assertEquals(setOf(validKey), reconciled.hashes)
         assertTrue(reconciled.orphanFiles.contains("broken.png"))
+        assertTrue(reconciled.orphanFiles.contains("garbage.png"))
 
         // Malformed binding entries never create phantom hashes.
         val parsed = ClipboardImageHashPolicy.parseBindings(
             setOf("garbage", "bad|", "|key", "good.png|100:abc")
         )
         assertEquals(mapOf("good.png" to "100:abc"), parsed)
+        assertFalse(ClipboardImageHashPolicy.isValidDedupeKey("100:abc"))
+        assertTrue(ClipboardImageHashPolicy.isValidDedupeKey(validKey))
+        assertFalse(ClipboardImageHashPolicy.isValidDedupeKey("0:${hex('a')}"))
+        assertFalse(ClipboardImageHashPolicy.isValidDedupeKey("100:${"A".repeat(64)}"))
     }
 
     @Test
     fun repeatedImportAttemptsAfterDeduplicationStaySingleEntry() {
-        val key = ClipboardImagePolicy.dedupeKey(100L, "abc")
+        val key = key(100L, 'a')
         val first = ClipboardImageHashPolicy.add(emptySet(), emptyMap(), "a.png", key)
         var images = first.images
         var bindings = first.bindings
