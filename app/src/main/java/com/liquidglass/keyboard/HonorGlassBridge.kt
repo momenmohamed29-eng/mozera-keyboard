@@ -231,15 +231,20 @@ internal object HonorGlassBridge {
     }
 
     /** Lens material on a single key: lifted dark cap, keys are lenses (Honor KEY kind). */
-    private var cachedKey: Any? = null
-    private var cachedKeyLifted = false
+    // Cache keyed by (radiusDp, lifted): both are baked into the constructed
+    // material (shape radius + lift mask), so a material is reusable only
+    // when BOTH match. Keying on lifted alone (previous behaviour) let a
+    // material built for one radius leak onto views that needed another.
+    private val keyMaterialCache = LinkedHashMap<Pair<Int, Boolean>, Any>(8)
 
     @android.annotation.TargetApi(29)
     fun applyKeyMaterial(view: View, radiusDp: Int) {
         if (!isAvailable()) return
         try {
-            if (cachedKey != null && cachedKeyLifted == lifted) {
-                setMaterial!!.invoke(null, view, cachedKey, newOpt())
+            val cacheKey = KeyMaterialCachePolicy.key(radiusDp, lifted)
+            val cached = keyMaterialCache[cacheKey]
+            if (cached != null) {
+                setMaterial!!.invoke(null, view, cached, newOpt())
                 return
             }
             val m = newMaterial() ?: return
@@ -267,8 +272,7 @@ internal object HonorGlassBridge {
             glassClass!!.getMethod("setDispersion", Float::class.javaPrimitiveType).invoke(glass, 0.2f)
             materialClass!!.getMethod("setGlassParamEx", glassClass).invoke(m, glass)
             setMaterial!!.invoke(null, view, m, newOpt())
-            cachedKey = m
-            cachedKeyLifted = lifted
+            keyMaterialCache[cacheKey] = m
         } catch (t: Throwable) { /* no-op */ }
     }
 
@@ -393,7 +397,7 @@ internal object HonorGlassBridge {
             if (SystemClock.uptimeMillis() - liftSince < hold) return
             liftSince = 0L
             lifted = liftWant
-            cachedKey = null   // key mask depends on the lift state
+            keyMaterialCache.clear()   // key mask depends on the lift state
         }
     }
 
@@ -553,4 +557,26 @@ internal object HonorGlassBridge {
         }
         return null
     }
+}
+
+/**
+ * Pure, JVM-testable policy for the Honor key-material cache.
+ *
+ * The Honor liquid-glass material bakes [radiusDp] (shape corner radius) and
+ * the [lifted] state (mask colour) into the constructed object, so a cached
+ * material may be reused for a new view only when BOTH values match the
+ * requested ones. This mirrors the cache logic in [HonorGlassBridge].
+ */
+internal object KeyMaterialCachePolicy {
+    fun canReuse(
+        cachedRadiusDp: Int?,
+        cachedLifted: Boolean,
+        requestedRadiusDp: Int,
+        requestedLifted: Boolean
+    ): Boolean =
+        cachedRadiusDp != null &&
+            cachedRadiusDp == requestedRadiusDp &&
+            cachedLifted == requestedLifted
+
+    fun key(radiusDp: Int, lifted: Boolean): Pair<Int, Boolean> = radiusDp to lifted
 }

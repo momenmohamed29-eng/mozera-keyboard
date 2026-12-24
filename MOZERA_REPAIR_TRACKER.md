@@ -1,6 +1,6 @@
 # MOZERA Repair Tracker
 
-Branch: dev/keyboard-foundation
+Branch: freebuff/mozera-repairs (current working branch; dev/keyboard-foundation and main are not modified)
 Policy: cumulative requirements; an item is closed only after implementation and verification. CI success alone does not prove device behavior.
 
 ## Open repair groups
@@ -15,7 +15,7 @@ Policy: cumulative requirements; an item is closed only after implementation and
 8. [ ] Clipboard Vault — history, pinned items, folders, search, editing, deletion, persistence and image attachment. Search UI/filtering and saved-snippet editing have been added; folders remain open, and both changes still need CI/device verification.
 9. [x] Translation composer — manual-only translate button shipped afb44d5; retry preserved; device-pending.
 10. [ ] Voice Rambler — permission flow, live partial results, stop/cancel, cursor insertion and Arabic/English accuracy.
-11. [ ] Typing suggestions — Arabic/English prediction quality, candidate ranking, emoji suggestions and sensitive-field behavior.
+11. [~] Typing suggestions — strip UI/clipping/readability/glass fixed in v33 (commit 710f2b3) and Honor glass radius cache fixed in v33 review (pending SHA); prediction quality, candidate ranking, emoji suggestions and sensitive-field behavior still open. Device visual verification pending.
 12. [ ] Autocorrect and personal dictionary — correction safety, learning policy, encrypted persistence, management and reset.
 13. [ ] Liquid Glass rendering — actual key material, press response, edge/refraction effects, contrast and performance.
 14. [~] Settings completeness — Gboard-style rows shipped 6f21c08; glass_blur/reduced_motion wired c1d665c; rebuild polish continues.
@@ -196,3 +196,12 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Android integration: `LiquidGlassImeService.kt`, `ClipboardPanel.kt`, `TranslationPanel.kt`, `LiveTranslationController.kt`, `KeyboardPrefs.kt`, `KeyboardDictionary.kt`.
 - New JVM tests: `ClipboardHistoryV3Test`, `RecentLanguagePolicyTest`, `KeyboardSymbolLayoutsTest` (+ long-prompt strip preview test).
 - NOT VERIFIED ON DEVICE (Honor 400 Pro not available in the workspace).
+
+### 2026-12-24 — v33 review fix (branch freebuff/mozera-repairs): Honor glass radius cache — JVM tests; device pending
+
+- Root cause: `HonorGlassBridge.applyKeyMaterial()` cached a single material keyed only on the `lifted` state, ignoring `radiusDp`. Materials built for one radius (e.g. 12dp) could be reused for views needing another (e.g. 16dp), so keyboard keys and suggestion chips could receive the wrong corner radius on Honor MagicOS.
+- Fix: cache is now keyed by `(radiusDp, lifted)` using `LinkedHashMap`, so each distinct radius gets its own material while identical (radius, lifted) pairs reuse the existing one. The lift-state transition in `onSample()` clears the whole cache (mask colour depends on lift). Material construction still uses the requested `radiusDp` for the shape.
+- Pure testable policy added: `KeyMaterialCachePolicy` (`canReuse`, `key`) with 5 JVM tests locking radius + lifted + null-cache behaviour. JVM tests cannot prove Honor MagicOS behaviour.
+- Reviewed all `applyKeyMaterial()` call sites (chip 16dp, Enter 14dp, keys 12dp, utility/icon buttons 12dp): cache was the conflict; call-site radii are unchanged this round. Note: these fixed radii do not track the keyboard-style corner radius (`keyCornerRadiusDp`); that is a separate follow-up, not addressed here. `applyBodyMaterial()` has the same single-cache pattern (radiusDp/dark ignored) and is also left for a follow-up to keep this change scoped.
+- Build/lint/tests: testDebugUnitTest 232 tests / 0 failures; lintDebug 0 errors; assembleDebug success.
+- NOT VERIFIED ON DEVICE (Honor 400 Pro not available in the workspace); clipping/readability/glass/RTL remain open.
