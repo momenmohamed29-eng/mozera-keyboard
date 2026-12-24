@@ -119,6 +119,50 @@ internal fun validateClipboardImageFile(file: File): String? {
 }
 
 /**
+ * Validates a stored clipboard image and decodes a bounded display preview.
+ *
+ * The same structure, format and dimension/dimension-limit checks as the
+ * import path run before BitmapFactory decodes anything. Returns null for a
+ * missing, empty, damaged, unsupported or unreadable file. The returned bitmap
+ * is owned by the caller (cache or recycle it); an invalid bitmap is recycled
+ * before returning null. Must run on a background executor.
+ */
+internal fun decodeValidatedClipboardPreview(
+    file: File,
+    reqEdgePx: Int
+): android.graphics.Bitmap? {
+    if (!file.isFile || file.length() <= 0L) return null
+    if (!ClipboardImagePolicy.isWithinSizeLimit(file.length())) return null
+    val mime = ClipboardImageFormatPolicy.detect(readClipboardImageHeader(file)) ?: return null
+    if (!ClipboardImagePolicy.isSupportedImageMime(mime)) return null
+    if (!validateStructureOnFile(file, mime)) return null
+    return try {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val width = bounds.outWidth
+        val height = bounds.outHeight
+        if (!ClipboardImageValidationPolicy.isWithinDecodeLimits(width, height)) return null
+        val maxEdge = reqEdgePx.coerceAtLeast(16)
+        val sample = ClipboardImageValidationPolicy.decodeSampleSize(width, height, maxEdge)
+        val options = android.graphics.BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+        }
+        val decoded = runCatching {
+            android.graphics.BitmapFactory.decodeFile(file.absolutePath, options)
+        }.getOrNull()
+        if (ClipboardThumbnailDecodePolicy.isValid(decoded) && decoded != null) {
+            decoded
+        } else {
+            if (decoded != null) runCatching { decoded.recycle() }
+            null
+        }
+    } catch (t: Throwable) {
+        null
+    }
+}
+
+/**
  * Reconciles stored image state with the directory contents. [excludeNames]
  * hides files that belong to the current operation (for example the temp file
  * being written) so they are never treated as orphans.

@@ -27,6 +27,40 @@ object ScreenshotImportPolicy {
     const val MAX_SCANNED_PER_RUN: Int = 40
     const val MAX_FAILED_SET_SIZE: Int = 500
 
+    /** Schema version for the bounded newest-window bootstrap (v36). */
+    const val DISCOVERY_SCHEMA_VERSION: Int = 1
+    const val BOOTSTRAP_MAX_ITEMS: Int = MAX_IMPORTS_PER_RUN
+
+    fun isBootstrapRequired(storedSchema: Int): Boolean =
+        storedSchema < DISCOVERY_SCHEMA_VERSION
+
+    /**
+     * Picks at most [limit] newest rows and returns them oldest-first so the
+     * durable cursor can advance safely while each item is handled. Older
+     * gallery history is deliberately outside this bounded bootstrap window.
+     */
+    fun selectBootstrapWindow(
+        newestFirst: List<Pair<Long, Long>>,
+        limit: Int = BOOTSTRAP_MAX_ITEMS
+    ): List<Pair<Long, Long>> {
+        if (limit <= 0) return emptyList()
+        return newestFirst.take(limit).sortedWith(compareBy({ it.first }, { it.second }))
+    }
+
+    /** Baseline cursor when no screenshots exist yet: capture in the same second still qualifies by id. */
+    fun emptyBaselineCursor(nowMs: Long): Pair<Long, Long> =
+        ((nowMs.coerceAtLeast(0L) / 1000L) * 1000L) to 0L
+
+    /** Moves the cursor forward only; never moves it backward or skips ahead blindly. */
+    fun advanceCursor(
+        cursorMs: Long,
+        cursorId: Long,
+        itemMs: Long,
+        itemId: Long
+    ): Pair<Long, Long> =
+        if (compareCursor(itemMs, itemId, cursorMs, cursorId) > 0) itemMs to itemId
+        else cursorMs to cursorId
+
     fun shouldRun(enabled: Boolean, hasPermission: Boolean): Boolean =
         enabled && hasPermission
 

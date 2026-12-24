@@ -96,4 +96,17 @@ class ClipboardImageInsertionPolicyTest {
             set = ClipboardImageInsertionPolicy.release(next, "a.png")
         }
     }
+
+    @Test
+    fun duplicateTapInsideCooldownIsBlocked() {
+        assertTrue(ClipboardImageInsertionPolicy.isDuplicateTap(1000L, 1200L))
+        assertFalse(ClipboardImageInsertionPolicy.isDuplicateTap(1000L, 1900L))
+    }
+
+    @Test
+    fun firstTapAndClockRollbackAreNotTreatedAsDuplicates() {
+        assertFalse(ClipboardImageInsertionPolicy.isDuplicateTap(0L, 500L))
+        // elapsedRealtime never rolls back, but a stale/zero baseline must be safe.
+        assertFalse(ClipboardImageInsertionPolicy.isDuplicateTap(2000L, 1500L))
+    }
 }

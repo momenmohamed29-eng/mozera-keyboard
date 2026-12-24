@@ -21,6 +21,16 @@ package com.liquidglass.keyboard
  * The guard is in-memory only and resets on process death.
  */
 object ClipboardImageInsertionPolicy {
+    /** Short per-image guard against accidental double taps after a successful insert. */
+    const val DUPLICATE_TAP_WINDOW_MS: Long = 800L
+
+    fun isDuplicateTap(
+        lastAcceptedAtMs: Long,
+        nowMs: Long,
+        windowMs: Long = DUPLICATE_TAP_WINDOW_MS
+    ): Boolean =
+        lastAcceptedAtMs > 0L && nowMs >= lastAcceptedAtMs && nowMs - lastAcceptedAtMs < windowMs
+
     fun canStart(inserting: Set<String>, fileName: String): Boolean =
         fileName.isNotBlank() && fileName !in inserting
 

@@ -568,8 +568,15 @@ import java.io.FileOutputStream
 
         // ---------- الصور: every tile carries pin / insert / delete ----------
         if (smartOn) {
+            val imageDir = java.io.File(filesDir, "clipboard-images")
+            // No arbitrary 1 KB filter: small valid images must still preview.
+            // Missing/empty files are excluded; damaged files show a broken
+            // placeholder and cannot be inserted until a valid preview exists.
             val imageNames = (historyPrefs.getStringSet("images", emptySet()) ?: emptySet())
-                .filter { java.io.File(java.io.File(filesDir, "clipboard-images"), it).length() > 1024 }
+                .filter { name ->
+                    val candidate = java.io.File(imageDir, name)
+                    candidate.isFile && candidate.length() > 0L
+                }
                 .let { names ->
                     val pinned = historyPrefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
                     names.sortedWith(compareByDescending<String> { it in pinned }.thenByDescending { it })
@@ -581,7 +588,6 @@ import java.io.FileOutputStream
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.TOP
                 }
-                val imageDir = java.io.File(filesDir, "clipboard-images")
                 imageNames.forEach { name ->
                     val file = java.io.File(imageDir, name)
                     if (!file.exists()) return@forEach
@@ -624,23 +630,18 @@ import java.io.FileOutputStream
                             setStroke(dp(1), Color.argb(0x88, 0xFF, 0x6E, 0x7A))
                         }
                     }
-                    val thumbKey = ClipboardThumbnailCachePolicy.key(file.name, file.length(), file.lastModified())
-                    val cachedThumb = clipboardThumbnailCache.get(thumbKey)
-                    if (ClipboardThumbnailDecodePolicy.isValid(cachedThumb)) {
-                        applyBitmap(cachedThumb!!)
-                    } else {
-                        if (cachedThumb != null) clipboardThumbnailCache.remove(thumbKey)
-                        imageExecutor.execute {
-                            val bm = runCatching {
-                                decodeSampledBitmapForDisplay(file.absolutePath, dp(64), dp(64))
-                            }.getOrNull()
-                            val valid = ClipboardThumbnailDecodePolicy.isValid(bm)
-                            if (valid && bm != null) clipboardThumbnailCache.put(thumbKey, bm)
-                            thumb.post {
-                                // Never bind a late decode to a recycled/other tile.
-                                if (ClipboardThumbnailDecodePolicy.isStaleBinding(thumb.tag, name)) return@post
-                                if (valid && bm != null) applyBitmap(bm) else showBrokenPlaceholder()
-                            }
+                    // Shared single-flight validated preview path: binds only
+                    // a real decoded image for this exact file metadata, and
+                    // shows the broken placeholder on missing/damaged content.
+                    requestClipboardPreview(file) { bm ->
+                        // Never bind a late decode to a recycled/other tile.
+                        if (ClipboardThumbnailDecodePolicy.isStaleBinding(thumb.tag, name)) {
+                            return@requestClipboardPreview
+                        }
+                        if (ClipboardThumbnailDecodePolicy.isValid(bm) && bm != null) {
+                            applyBitmap(bm)
+                        } else {
+                            showBrokenPlaceholder()
                         }
                     }
                     val pinned = historyPrefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
@@ -953,31 +954,55 @@ import java.io.FileOutputStream
             if (KeyboardPrefs.isScreenshotImportEnabled(this) && !hasScreenshotPermission()) {
                 showToolbarMessage("لقطات الشاشة تحتاج إذن الصور — فعّله من إعدادات الكيبورد.")
             }
+            handler.removeCallbacks(screenshotRetryShort)
+            handler.removeCallbacks(screenshotRetryLong)
             screenshotObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
             screenshotObserver = null
             return
         }
-        if (screenshotObserver != null) return
-        val observer = object : android.database.ContentObserver(handler) {
-            override fun onChange(selfChange: Boolean) {
-                // MediaStore query + file copy NEVER on the IME main thread —
-                // this was freezing typing ("مفيش حاجه بتتكتب اصلا").
-                imageExecutor.execute { runCatching { importLatestScreenshot() } }
+        if (screenshotObserver == null) {
+            val observer = object : android.database.ContentObserver(handler) {
+                override fun onChange(selfChange: Boolean) {
+                    // Coalesced discovery on its own executor; never on main.
+                    requestScreenshotImport()
+                }
+            }
+            runCatching {
+                contentResolver.registerContentObserver(
+                    android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, observer
+                )
+            }
+            screenshotObserver = observer
+        }
+        // Always re-evaluate on open/reopen even when the observer is already
+        // registered: catches captures made while the keyboard was closed and
+        // any missed observer event without continuous background monitoring.
+        requestScreenshotImport()
+        handler.removeCallbacks(screenshotRetryShort)
+        handler.removeCallbacks(screenshotRetryLong)
+        // Bounded lifecycle-tied retries catch MediaStore indexing lag shortly
+        // after a capture. Both are cancelled when the keyboard closes.
+        handler.postDelayed(screenshotRetryShort, 600L)
+        handler.postDelayed(screenshotRetryLong, 1800L)
+    }
+
+    internal fun LiquidGlassImeService.requestScreenshotImport() {
+        if (!isImeSessionActive) return
+        if (!ScreenshotImportPolicy.shouldRun(
+                KeyboardPrefs.isScreenshotImportEnabled(this), hasScreenshotPermission()
+            )
+        ) return
+        if (!screenshotDiscoveryGate.begin()) return
+        screenshotExecutor.execute {
+            while (true) {
+                runCatching { importLatestScreenshot() }
+                val again = screenshotDiscoveryGate.end()
+                if (!again || !isImeSessionActive) {
+                    if (again) screenshotDiscoveryGate.reset()
+                    break
+                }
             }
         }
-        runCatching {
-            contentResolver.registerContentObserver(
-                android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, observer
-            )
-        }
-        screenshotObserver = observer
-        imageExecutor.execute { runCatching { importLatestScreenshot() } }
-        // MediaStore indexing of a freshly captured screenshot can lag behind
-        // the keyboard open. A single delayed retry (lifecycle-tied, not
-        // continuous polling) catches captures indexed shortly after open.
-        handler.postDelayed({
-            if (isInputViewShown) imageExecutor.execute { runCatching { importLatestScreenshot() } }
-        }, 1500L)
     }
 
     /**
@@ -1010,15 +1035,102 @@ import java.io.FileOutputStream
             val sanitized = ScreenshotImportPolicy.sanitizeFailedEntries(rawFailed)
             val failedSet = sanitized.toMutableSet()
             var importedCount = 0
+            var schemaVar = clipPrefs.getInt("screenshot_discovery_schema", 0)
 
             fun persist(): Boolean = clipPrefs.edit()
                 .putLong("last_screenshot_import", cursorMsVar)
                 .putLong("last_screenshot_import_id", cursorIdVar)
                 .putStringSet("screenshot_failed_imports", failedSet.toSet())
+                .putInt("screenshot_discovery_schema", schemaVar)
                 .commit()
 
             // Persist sanitized state (drops malformed/duplicate entries) if it changed.
             if (sanitized != rawFailed) persist()
+
+            // Bootstrap (once per install/upgrade): import a bounded window of
+            // the NEWEST existing screenshots, oldest-first inside that window,
+            // then baseline the cursor at the newest one. Older gallery history
+            // is intentionally not flooded into the clipboard store. This fixes
+            // captures taken while the keyboard was closed being stuck behind
+            // a huge ascending backlog (v35.6 regression).
+            if (ScreenshotImportPolicy.isBootstrapRequired(schemaVar)) {
+                val newestRows = runCatching {
+                    val rows = ArrayList<Pair<Long, Long>>()
+                    contentResolver.query(
+                        uri, projection, selection, baseArgs,
+                        "$dateAddedColumn DESC, $idColumn DESC"
+                    )?.use { cursor ->
+                        val dateIndex = cursor.getColumnIndexOrThrow(dateAddedColumn)
+                        val idIndex = cursor.getColumnIndexOrThrow(idColumn)
+                        while (cursor.moveToNext() &&
+                            rows.size < ScreenshotImportPolicy.BOOTSTRAP_MAX_ITEMS
+                        ) {
+                            rows.add((cursor.getLong(dateIndex) * 1000L) to cursor.getLong(idIndex))
+                        }
+                    }
+                    rows
+                }.getOrDefault(emptyList())
+                if (newestRows.isEmpty()) {
+                    val baseline = ScreenshotImportPolicy.emptyBaselineCursor(System.currentTimeMillis())
+                    val next = ScreenshotImportPolicy.advanceCursor(
+                        cursorMsVar, cursorIdVar, baseline.first, baseline.second
+                    )
+                    cursorMsVar = next.first
+                    cursorIdVar = next.second
+                    schemaVar = ScreenshotImportPolicy.DISCOVERY_SCHEMA_VERSION
+                    persist()
+                } else {
+                    val windowAsc = ScreenshotImportPolicy.selectBootstrapWindow(newestRows)
+                    var paused = false
+                    for ((ms, id) in windowAsc) {
+                        if (!ScreenshotImportPolicy.withinImportBudget(importedCount)) {
+                            paused = true
+                            break
+                        }
+                        if (ScreenshotImportPolicy.hasFailure(failedSet, ms, id)) {
+                            val next = ScreenshotImportPolicy.advanceCursor(cursorMsVar, cursorIdVar, ms, id)
+                            cursorMsVar = next.first
+                            cursorIdVar = next.second
+                            if (!persist()) { paused = true; break }
+                            continue
+                        }
+                        val imageUri = android.content.ContentUris.withAppendedId(uri, id)
+                        val saved = runCatching {
+                            saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
+                        }.getOrDefault(false)
+                        if (saved) {
+                            importedCount++
+                            val next = ScreenshotImportPolicy.advanceCursor(cursorMsVar, cursorIdVar, ms, id)
+                            cursorMsVar = next.first
+                            cursorIdVar = next.second
+                            if (!persist()) { paused = true; break }
+                        } else {
+                            val updated = ScreenshotImportPolicy.recordFailure(failedSet, ms, id, 1)
+                            if (updated == null) {
+                                // Queue full: pause without advancing past this item.
+                                paused = true
+                                break
+                            }
+                            failedSet.clear()
+                            failedSet.addAll(updated)
+                            val next = ScreenshotImportPolicy.advanceCursor(cursorMsVar, cursorIdVar, ms, id)
+                            cursorMsVar = next.first
+                            cursorIdVar = next.second
+                            if (!persist()) { paused = true; break }
+                        }
+                    }
+                    if (!paused) {
+                        val newest = windowAsc.last()
+                        val next = ScreenshotImportPolicy.advanceCursor(
+                            cursorMsVar, cursorIdVar, newest.first, newest.second
+                        )
+                        cursorMsVar = next.first
+                        cursorIdVar = next.second
+                        schemaVar = ScreenshotImportPolicy.DISCOVERY_SCHEMA_VERSION
+                    }
+                    persist()
+                }
+            }
 
             // Phase 1: retry pending failures independently of the cursor,
             // oldest (dateAdded, id) first so newer items cannot starve them.
@@ -1055,7 +1167,9 @@ import java.io.FileOutputStream
             // Phase 2: discover items newer than the snapshot cursor in
             // ascending (dateAdded, id) order. Every item is either imported or
             // durably queued before the cursor advances past it; a full queue
-            // pauses discovery without consuming this item.
+            // pauses discovery without consuming this item. Skipped while a
+            // bootstrap is paused so old backlog cannot starve new captures.
+            if (!ScreenshotImportPolicy.isBootstrapRequired(schemaVar)) {
             val scanStartMs = cursorMsVar
             val scanStartId = cursorIdVar
             var scanSelection = "($selection)"
@@ -1113,6 +1227,7 @@ import java.io.FileOutputStream
                     if (!persist()) break
                 }
             }
+            }
         } catch (t: Throwable) { /* gallery unreadable: keep keyboard alive */ }
     }
 
@@ -1144,20 +1259,8 @@ import java.io.FileOutputStream
         path: String,
         reqW: Int,
         reqH: Int
-    ): android.graphics.Bitmap? = runCatching {
-        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        android.graphics.BitmapFactory.decodeFile(path, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= reqW && bounds.outHeight / (sample * 2) >= reqH) {
-            sample *= 2
-        }
-        val options = android.graphics.BitmapFactory.Options().apply {
-            inSampleSize = sample
-            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
-        }
-        android.graphics.BitmapFactory.decodeFile(path, options)
-    }.getOrNull()
+    ): android.graphics.Bitmap? =
+        decodeValidatedClipboardPreview(java.io.File(path), maxOf(reqW, reqH))
 
     /** Downsampled thumbnail loader for the clipboard image row. */
     internal fun LiquidGlassImeService.decodeSampledBitmap(path: String, reqW: Int, reqH: Int): android.graphics.Bitmap? = try {
@@ -1182,8 +1285,25 @@ import java.io.FileOutputStream
             showToolbarMessage("إدراج الصور يحتاج Android 7.1 أو أحدث.")
             return false
         }
-        if (!file.exists() || !file.canRead() || file.length() <= 0L) {
+        if (!file.isFile || !file.canRead() || file.length() <= 0L) {
             showToolbarMessage("ملف الصورة لم يعد موجودًا. أعد إضافته إلى الحافظة.")
+            return false
+        }
+        // Only the file whose current bytes produced the shown preview may be
+        // inserted. Failed/corrupt files never reach commitContent; a still
+        // decoding preview is requested and the tap is safely rejected.
+        val previewState = clipboardPreviewState(file)
+        if (previewState == ClipboardImagePreviewPolicy.PreviewState.MISSING) {
+            showToolbarMessage("ملف الصورة لم يعد موجودًا. أعد إضافته إلى الحافظة.")
+            return false
+        }
+        if (previewState == ClipboardImagePreviewPolicy.PreviewState.FAILED) {
+            showToolbarMessage("تعذر إدراج الصورة: الملف تالف أو غير مكتمل.")
+            return false
+        }
+        if (previewState == ClipboardImagePreviewPolicy.PreviewState.LOADING) {
+            requestClipboardPreview(file) { _ -> }
+            showToolbarMessage("جاري تجهيز الصورة…")
             return false
         }
         // Actual format comes from validated file content; the extension is
@@ -1194,8 +1314,15 @@ import java.io.FileOutputStream
             return false
         }
         val editorMimes = currentInputEditorInfo?.contentMimeTypes
-        if (!ClipboardImageMimePolicy.isCompatible(mime, editorMimes)) {
+        if (ClipboardImageMimePolicy.editorDecision(mime, editorMimes) ==
+            ClipboardImageMimePolicy.EditorMimeDecision.DECLARED_INCOMPATIBLE
+        ) {
             showToolbarMessage("التطبيق المفتوح لا يدعم استقبال الصور من لوحة المفاتيح.")
+            return false
+        }
+        val connection = currentInputConnection
+        if (connection == null) {
+            showToolbarMessage("لا يوجد حقل كتابة نشط لإدراج الصورة.")
             return false
         }
         if (file.name.isBlank() || !clipboardImageInserting.add(file.name)) {
@@ -1203,6 +1330,14 @@ import java.io.FileOutputStream
             return false
         }
         try {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (ClipboardImageInsertionPolicy.isDuplicateTap(
+                    clipboardImageLastInsertMs[file.name] ?: 0L, now
+                )
+            ) {
+                showToolbarMessage("تم إدراج الصورة بالفعل.")
+                return false
+            }
             val uri = androidx.core.content.FileProvider.getUriForFile(
                 this, "$packageName.fileprovider", file
             )
@@ -1210,11 +1345,19 @@ import java.io.FileOutputStream
                 uri, android.content.ClipDescription("MOZERA clipboard image", arrayOf(mime)), null
             )
             val flags = android.view.inputmethod.InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION
-            val inserted = currentInputConnection?.commitContent(info, flags, null) == true
+            val inserted = connection.commitContent(info, flags, null)
             if (inserted) {
+                if (clipboardImageLastInsertMs.size > 64) clipboardImageLastInsertMs.clear()
+                clipboardImageLastInsertMs[file.name] = now
                 clipboardChipActive = false
                 clipboardChipImageName = null
-            } else showToolbarMessage("التطبيق رفض إدراج الصورة.")
+                clipboardChipThumbnail = null
+                clipboardChipThumbnailName = null
+            } else {
+                // commitContent false only means the editor refused the request;
+                // the card stays available for another app or a safe retry.
+                showToolbarMessage("التطبيق المفتوح لم يقبل إدراج الصورة.")
+            }
             return inserted
         } catch (t: Throwable) {
             showToolbarMessage("تعذر إدراج الصورة: " + (t.localizedMessage ?: "خطأ غير معروف"))
@@ -1232,7 +1375,17 @@ import java.io.FileOutputStream
             val thumbKey = ClipboardThumbnailCachePolicy.key(name, file.length(), file.lastModified())
             ClipboardImagePersistence.deleteImage(prefs, directory, name)
             clipboardThumbnailCache.remove(thumbKey)
+            clipboardThumbnailFailures.remove(thumbKey)
+            clipboardPreviewValidated.remove(name)
+            clipboardImageLastInsertMs.remove(name)
             handler.post {
+                if (clipboardChipImageName == name) {
+                    clipboardChipActive = false
+                    clipboardChipImageName = null
+                    clipboardChipThumbnail = null
+                    clipboardChipThumbnailName = null
+                    updateSmartSuggestions()
+                }
                 if (isClipboardPanelVisible && isInputViewShown) setInputView(onCreateInputView())
             }
         }

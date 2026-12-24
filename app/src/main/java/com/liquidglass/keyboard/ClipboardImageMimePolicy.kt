@@ -31,4 +31,34 @@ object ClipboardImageMimePolicy {
             declared == actual || declared == "image/*"
         }
     }
+
+    enum class EditorMimeDecision { DECLARED_COMPATIBLE, DECLARED_INCOMPATIBLE, UNDECLARED }
+
+    /**
+     * Many editors accept commitContent without declaring contentMimeTypes.
+     * Only an explicit, valid declaration that excludes the image is treated
+     * as incompatible; null/empty declarations still allow an attempt and let
+     * the editor's commitContent result decide.
+     */
+    fun editorDecision(actualMime: String?, editorMimes: Array<String>?): EditorMimeDecision {
+        val declared = editorMimes?.filter { it.isNotBlank() } ?: emptyList()
+        if (declared.isEmpty()) return EditorMimeDecision.UNDECLARED
+        if (isCompatible(actualMime, declared.toTypedArray())) {
+            return EditorMimeDecision.DECLARED_COMPATIBLE
+        }
+        val validImageDeclarations = declared.filter { isValidDeclaration(it) }
+        val hasNonImageMimeDeclaration = declared.any { raw ->
+            val normalized = raw.trim().lowercase()
+            concreteAnyMime.matches(normalized) && !normalized.startsWith("image/")
+        }
+        // Malformed-only declarations are ignored (attempt commitContent); a
+        // concrete non-image declaration is an explicit refusal of images.
+        return if (validImageDeclarations.isEmpty() && !hasNonImageMimeDeclaration) {
+            EditorMimeDecision.UNDECLARED
+        } else {
+            EditorMimeDecision.DECLARED_INCOMPATIBLE
+        }
+    }
+
+    private val concreteAnyMime = Regex("^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$")
 }

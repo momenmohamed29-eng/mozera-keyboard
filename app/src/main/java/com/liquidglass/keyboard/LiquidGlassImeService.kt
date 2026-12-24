@@ -149,6 +149,7 @@ class LiquidGlassImeService : InputMethodService() {
         inputRootRef?.get()?.let { HonorGlassBridge.resume(it) }
         // Screenshot → clipboard (opt-in from settings): watch the gallery's
         // Screenshots folder and import each new capture into the panel.
+        isImeSessionActive = true
         maybeObserveScreenshots()
         if (!clipboardListenerRegistered) {
             clipboardManager.addPrimaryClipChangedListener(clipboardChangeListener)
@@ -189,11 +190,29 @@ class LiquidGlassImeService : InputMethodService() {
             handler.post { setInputView(onCreateInputView()) }
         }
     }
+    override fun onWindowShown() {
+        super.onWindowShown()
+        isImeSessionActive = true
+        // Re-evaluate eligible image sources on every window show and refresh
+        // the strip once the views exist (an early import may have finished
+        // before onCreateInputView created the suggestion strip).
+        maybeObserveScreenshots()
+        updateSmartSuggestions()
+    }
+
+    override fun onWindowHidden() {
+        isImeSessionActive = false
+        super.onWindowHidden()
+    }
+
     override fun onFinishInputView(finishingInput: Boolean) {
         dismissKeyPreview()
         HonorGlassBridge.stop()
         if (isTranslationPanelVisible) finishLiveTranslation()
-        // No background monitoring while the keyboard is closed.
+        // No background monitoring or delayed retries while the keyboard is closed.
+        isImeSessionActive = false
+        handler.removeCallbacks(screenshotRetryShort)
+        handler.removeCallbacks(screenshotRetryLong)
         screenshotObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
         screenshotObserver = null
         clipboardCaptureRequestId += 1
@@ -329,8 +348,7 @@ class LiquidGlassImeService : InputMethodService() {
     internal var pendingClipboardChip: KeyboardSuggestion? = null
     /** Real thumbnail for the image clipboard chip (decoded off main thread). */
     internal var clipboardChipThumbnail: android.graphics.Bitmap? = null
-    private var clipboardChipThumbnailName: String? = null
-    private var clipboardChipThumbnailRequested: String? = null
+    internal var clipboardChipThumbnailName: String? = null
     /**
      * Clipboard keys whose last attempt left text in the editor (partial/full
      * insert or unknown editor state). A full retry would duplicate text, so
@@ -382,6 +400,22 @@ class LiquidGlassImeService : InputMethodService() {
     /** Clipboard thumbnails decode off the main thread — a panel full of
      *  screenshots used to jank (and fail silently into blank tiles). */
     internal val imageExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
+    /** Dedicated single lane for screenshot discovery so previews stay responsive. */
+    internal val screenshotExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "MOZERA-Screenshot").apply { isDaemon = true }
+    }
+    internal val screenshotDiscoveryGate = CoalescingWorkGate()
+    @Volatile internal var isImeSessionActive = false
+    internal val screenshotRetryShort = Runnable { if (isImeSessionActive) requestScreenshotImport() }
+    internal val screenshotRetryLong = Runnable { if (isImeSessionActive) requestScreenshotImport() }
+    /** Bounded negative preview cache: failed files are not decoded again in a loop. */
+    internal val clipboardThumbnailFailures = android.util.LruCache<String, Boolean>(32)
+    /** File name -> metadata fingerprint validated by a real decoded preview. */
+    internal val clipboardPreviewValidated = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Metadata key -> callbacks awaiting the single in-flight preview decode. */
+    internal val clipboardPreviewInFlight =
+        java.util.concurrent.ConcurrentHashMap<String, MutableList<(android.graphics.Bitmap?) -> Unit>>()
+    internal val clipboardPreviewInFlightLock = Any()
     /** Dedicated lane for startup warmup/model downloads; never image work. */
     private val warmupExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "MOZERA-Warmup").apply { isDaemon = true }
@@ -390,6 +424,8 @@ class LiquidGlassImeService : InputMethodService() {
     internal val clipboardThumbnailCache = android.util.LruCache<String, android.graphics.Bitmap>(32)
     /** File names of clipboard images currently being inserted (duplicate guard). */
     internal val clipboardImageInserting = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Last accepted insertion time per image for accidental double-tap protection. */
+    internal val clipboardImageLastInsertMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     /** Live enter/search key — the label is refreshed on every input start so
      *  a stale search glyph never shows in a chat (and vice versa). */
     private var enterButton: TextView? = null
@@ -1434,13 +1470,38 @@ class LiquidGlassImeService : InputMethodService() {
                 )
             ) return null
             val file = File(File(filesDir, "clipboard-images"), imageName)
-            if (!file.exists()) return null
-            ensureClipboardChipThumbnail(imageName, file)
-            val hasThumb = clipboardChipThumbnail?.let {
-                clipboardChipThumbnailName == imageName && !it.isRecycled
-            } == true
+            if (!file.isFile || file.length() <= 0L) return null
+            val cachedThumb = clipboardThumbnailCache.get(clipboardPreviewCacheKey(file))
+            if (ClipboardThumbnailDecodePolicy.isValid(cachedThumb) && cachedThumb != null) {
+                clipboardPreviewValidated[file.name] = clipboardPreviewFingerprint(file)
+                clipboardChipThumbnail = cachedThumb
+                clipboardChipThumbnailName = imageName
+            } else {
+                val previewState = clipboardPreviewState(file)
+                if (!ClipboardImagePreviewPolicy.canRequestPreview(previewState)) {
+                    if (clipboardChipThumbnailName == imageName) {
+                        clipboardChipThumbnail = null
+                        clipboardChipThumbnailName = null
+                    }
+                    return null
+                }
+                // No text placeholder: the image chip appears only after a real
+                // validated preview decodes. Failures are cached and suppress it.
+                requestClipboardPreview(file) { bitmap ->
+                    if (clipboardChipImageName != imageName) return@requestClipboardPreview
+                    if (ClipboardThumbnailDecodePolicy.isValid(bitmap) && bitmap != null) {
+                        clipboardChipThumbnail = bitmap
+                        clipboardChipThumbnailName = imageName
+                    } else if (clipboardChipThumbnailName == imageName) {
+                        clipboardChipThumbnail = null
+                        clipboardChipThumbnailName = null
+                    }
+                    updateSmartSuggestions()
+                }
+                return null
+            }
             return KeyboardSuggestion(
-                text = ClipboardSuggestionPolicy.imageChipLabel(hasThumb),
+                text = ClipboardSuggestionPolicy.imageChipLabel(true),
                 replaceLength = 0,
                 clipboardKey = key,
                 clipboardImageName = imageName
@@ -1481,7 +1542,6 @@ class LiquidGlassImeService : InputMethodService() {
             pendingClipboardChip = null
             clipboardChipThumbnail = null
             clipboardChipThumbnailName = null
-            clipboardChipThumbnailRequested = null
         }
     }
 
@@ -1499,48 +1559,6 @@ class LiquidGlassImeService : InputMethodService() {
         val filtered = lastRenderedSuggestions.filterNot { it.isClipboard() }.toList()
         renderSuggestions(composeStrip(filtered))
         updateSmartSuggestions()
-    }
-
-    /**
-     * Loads the clipboard image thumbnail into the strip chip without ever
-     * decoding on the main thread (review fix 3). Uses the shared LRU cache
-     * filled by the clipboard panel as well.
-     */
-    private fun ensureClipboardChipThumbnail(imageName: String, file: File) {
-        val thumbKey = ClipboardThumbnailCachePolicy.key(file.name, file.length(), file.lastModified())
-        val cached = clipboardThumbnailCache.get(thumbKey)
-        if (ClipboardThumbnailDecodePolicy.isValid(cached)) {
-            clipboardChipThumbnail = cached
-            clipboardChipThumbnailName = imageName
-            return
-        } else if (cached != null) {
-            clipboardThumbnailCache.remove(thumbKey)
-        }
-        if (clipboardChipThumbnailRequested == imageName) return
-        clipboardChipThumbnailRequested = imageName
-        val side = dp(56)
-        imageExecutor.execute {
-            val bm = runCatching {
-                decodeSampledBitmapForDisplay(file.absolutePath, side, side)
-            }.getOrNull()
-            if (ClipboardThumbnailDecodePolicy.isValid(bm) && bm != null) clipboardThumbnailCache.put(thumbKey, bm)
-            handler.post {
-                if (bm == null) {
-                    if (clipboardChipThumbnailRequested == imageName) {
-                        clipboardChipThumbnailRequested = null
-                    }
-                } else if (ClipboardThumbnailDecodePolicy.isValid(bm) && clipboardChipImageName == imageName) {
-                    clipboardChipThumbnail = bm
-                    clipboardChipThumbnailName = imageName
-                    updateSmartSuggestions()
-                } else if (bm != null && !ClipboardThumbnailDecodePolicy.isValid(bm)) {
-                    clipboardThumbnailCache.remove(thumbKey)
-                    if (clipboardChipThumbnailRequested == imageName) {
-                        clipboardChipThumbnailRequested = null
-                    }
-                }
-            }
-        }
     }
 
     /** Final strip = clipboard chip first + current suggestions, bounded by slots. */
@@ -1598,8 +1616,8 @@ class LiquidGlassImeService : InputMethodService() {
                     clipboardChipThumbnailName == imageName && !it.isRecycled
                 }
             } else null
-            chip.text = if (imageName != null) {
-                ClipboardSuggestionPolicy.imageChipLabel(thumb != null)
+            chip.text = if (imageName != null && thumb != null) {
+                ClipboardSuggestionPolicy.imageChipLabel(true)
             } else suggestion?.text.orEmpty()
             // Real thumbnail inside the suggestion chip (review fix 3); the
             // bitmap is decoded on imageExecutor, never on the main thread.
@@ -1618,7 +1636,10 @@ class LiquidGlassImeService : InputMethodService() {
             } else {
                 chip.setCompoundDrawables(null, null, null, null)
             }
-            chip.visibility = if (suggestion == null) View.GONE else View.VISIBLE
+            // Never render an image chip without its actual preview (no text
+            // placeholder such as "صورة من الحافظة" where a thumbnail belongs).
+            val canShow = suggestion != null && (imageName == null || thumb != null)
+            chip.visibility = if (canShow) View.VISIBLE else View.GONE
             if (index == mainIndex) {
                 chip.typeface = android.graphics.Typeface.DEFAULT_BOLD
                 chip.textSize = 17f
@@ -2890,6 +2911,8 @@ class LiquidGlassImeService : InputMethodService() {
         suggestionExecutor.shutdownNow()
         clipboardExecutor.shutdownNow()
         imageExecutor.shutdownNow()
+        screenshotExecutor.shutdownNow()
+        screenshotDiscoveryGate.reset()
         warmupExecutor.shutdownNow()
         stopInlineVoice(cancel = true)
         suggestionViews.clear()
