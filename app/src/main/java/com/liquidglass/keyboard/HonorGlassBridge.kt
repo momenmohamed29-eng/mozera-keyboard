@@ -171,14 +171,20 @@ internal object HonorGlassBridge {
     }
 
     /** Full liquid-glass material on a slab view (keyboard body / panel / popup). */
-    private var cachedBody: Any? = null
+    // Cache keyed by (radiusDp, dark): both are baked into the constructed
+    // material (shape radius + tint mask), so a material is reusable only
+    // when BOTH match. A single entry (previous behaviour) could leak a
+    // material built for one radius/darkness onto views needing another.
+    private val bodyMaterialCache = LinkedHashMap<Pair<Int, Boolean>, Any>(8)
 
     @android.annotation.TargetApi(29)
     fun applyBodyMaterial(view: View, radiusDp: Int, dark: Boolean = true) {
         if (!isAvailable()) return
         try {
-            if (cachedBody != null) {
-                setMaterial!!.invoke(null, view, cachedBody, newOpt())
+            val cacheKey = BodyMaterialCachePolicy.key(radiusDp, dark)
+            val cached = bodyMaterialCache[cacheKey]
+            if (cached != null) {
+                setMaterial!!.invoke(null, view, cached, newOpt())
                 return
             }
             val m = newMaterial() ?: return
@@ -226,7 +232,7 @@ internal object HonorGlassBridge {
             }
             materialClass!!.getMethod("setEdgeLightParamEx", edgeClass).invoke(m, edge)
             setMaterial!!.invoke(null, view, m, newOpt())
-            cachedBody = m
+            bodyMaterialCache[cacheKey] = m
         } catch (t: Throwable) { /* no-op */ }
     }
 
@@ -579,4 +585,26 @@ internal object KeyMaterialCachePolicy {
             cachedLifted == requestedLifted
 
     fun key(radiusDp: Int, lifted: Boolean): Pair<Int, Boolean> = radiusDp to lifted
+}
+
+/**
+ * Pure, JVM-testable policy for the Honor body-material cache.
+ *
+ * The Honor liquid-glass body material bakes [radiusDp] (shape corner radius)
+ * and the [dark] flag (tint mask) into the constructed object, so a cached
+ * material may be reused for a new view only when BOTH values match the
+ * requested ones. This mirrors the cache logic in [HonorGlassBridge].
+ */
+internal object BodyMaterialCachePolicy {
+    fun canReuse(
+        cachedRadiusDp: Int?,
+        cachedDark: Boolean,
+        requestedRadiusDp: Int,
+        requestedDark: Boolean
+    ): Boolean =
+        cachedRadiusDp != null &&
+            cachedRadiusDp == requestedRadiusDp &&
+            cachedDark == requestedDark
+
+    fun key(radiusDp: Int, dark: Boolean): Pair<Int, Boolean> = radiusDp to dark
 }

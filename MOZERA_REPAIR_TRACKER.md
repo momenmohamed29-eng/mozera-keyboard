@@ -205,3 +205,13 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Reviewed all `applyKeyMaterial()` call sites (chip 16dp, Enter 14dp, keys 12dp, utility/icon buttons 12dp): cache was the conflict; call-site radii are unchanged this round. Note: these fixed radii do not track the keyboard-style corner radius (`keyCornerRadiusDp`); that is a separate follow-up, not addressed here. `applyBodyMaterial()` has the same single-cache pattern (radiusDp/dark ignored) and is also left for a follow-up to keep this change scoped.
 - Build/lint/tests: testDebugUnitTest 232 tests / 0 failures; lintDebug 0 errors; assembleDebug success.
 - NOT VERIFIED ON DEVICE (Honor 400 Pro not available in the workspace); clipping/readability/glass/RTL remain open.
+
+### 2026-12-24 — v34 (branch freebuff/mozera-repairs): Honor body-material cache (radiusDp + dark) — JVM tests; device pending
+
+- Root cause: `HonorGlassBridge.applyBodyMaterial()` cached a single material keyed on nothing (any non-null entry reused), ignoring `radiusDp` and `dark`. Materials built for one radius/darkness could be reused for panels/sheets needing another.
+- Fix: cache is now `LinkedHashMap<Pair<Int, Boolean>, Any>` keyed by `(radiusDp, dark)`. Each distinct pair gets its own material; identical pairs reuse. Construction still uses the requested `radiusDp` for the shape and `dark` for the tint mask. No design values or call sites changed.
+- `applyKeyMaterial()` and its prior fix are untouched.
+- Pure testable policy added: `BodyMaterialCachePolicy` (`canReuse`, `key`) with 5 JVM tests locking radius, dark and null-cache behaviour. JVM tests cannot prove Honor MagicOS behaviour.
+- Reviewed all `applyBodyMaterial()` call sites (TranslationPanel x2, VoicePanel, QuickSettingsPanel, ClipboardPanel, sheet radius 14, keyboard root radius 28): cache was the conflict; call-site values unchanged this round.
+- Build/lint/tests: testDebugUnitTest 237 tests / 0 failures; lintDebug 0 errors; compileDebugSources success; assembleDebug success.
+- NOT VERIFIED ON DEVICE (Honor 400 Pro not available in the workspace).
