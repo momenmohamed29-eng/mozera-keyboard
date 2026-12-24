@@ -196,6 +196,17 @@ class LiquidGlassImeService : InputMethodService() {
     private var isStickerPanelVisible = false
     private var isQuickSettingsVisible = false
     private var isClipboardPanelVisible = false
+    // Clipboard panel transient UI state (inline flows — AlertDialog never
+    // opens from an IME window, so search/move/edit/add all live in-panel).
+    private var clipboardSearchQuery: String? = null
+    private var clipboardSearchField: EditText? = null
+    private var clipboardSearchRebuild: Runnable? = null
+    private var clipboardPendingMove: String? = null
+    private var clipboardEditingSnippet: String? = null
+    private var clipboardClearArmed = false
+    private var clipboardSortNewest = true
+    private var clipboardManageFolders = false
+    private var clipboardAddingFolder = false
     private var translationDraft: String = ""
     private var translationSourceLanguage: String = "auto"
     private var translationTargetLanguage: String = "en"
@@ -254,6 +265,24 @@ class LiquidGlassImeService : InputMethodService() {
     override fun onCreateInputView(): View {
         suggestionViews.clear()
         lastRenderedSuggestions = emptyList()
+        // Leaving the clipboard resets its inline flows.
+        if (!isClipboardPanelVisible) {
+            clipboardSearchQuery = null
+            clipboardSearchField = null
+            clipboardSearchRebuild = null
+            clipboardPendingMove = null
+            clipboardEditingSnippet = null
+            clipboardClearArmed = false
+            clipboardManageFolders = false
+            clipboardAddingFolder = false
+        }
+        // No harsh black strip under the keyboard: the nav bar takes the
+        // keyboard's own dark glass tone (Gboard-style continuity).
+        runCatching {
+            val imeWindow = getWindow()?.window ?: return@runCatching
+            imeWindow.navigationBarColor = Color.rgb(22, 24, 30)
+            imeWindow.setBackgroundDrawable(ColorDrawable(Color.rgb(22, 24, 30)))
+        }
         applyPreferredRefreshRate()
         applyGlassWindowEffect()
         applyFloatingWindow()
@@ -1248,7 +1277,7 @@ class LiquidGlassImeService : InputMethodService() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            background = glassPanelDrawable(dp(16), true)
+            background = panelSurface(16, true)
         }
         HonorGlassBridge.applyBodyMaterial(panel, 16)
         val titleRow = LinearLayout(this).apply {
@@ -1287,7 +1316,8 @@ class LiquidGlassImeService : InputMethodService() {
             maxLines = 1
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(6), dp(8), dp(6))
-            background = glassKeyDrawable(true, false)
+            background = if (HonorGlassBridge.isAvailable()) clearGlassKeyDrawable(true)
+                else glassKeyDrawable(true, false)
             contentDescription = label
         }
         val oneHandMode = KeyboardPrefs.getOneHandMode(this)
@@ -1451,7 +1481,7 @@ class LiquidGlassImeService : InputMethodService() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(9), dp(7), dp(9), dp(9))
-            background = glassPanelDrawable(dp(16), true)
+            background = panelSurface(16, true)
         }
         HonorGlassBridge.applyBodyMaterial(panel, 16)
         val header = LinearLayout(this).apply {
@@ -1527,7 +1557,7 @@ class LiquidGlassImeService : InputMethodService() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(7), dp(4), dp(7), dp(5))
-            background = glassPanelDrawable(dp(14), true)
+            background = panelSurface(14, true)
         }
         HonorGlassBridge.applyBodyMaterial(panel, 16)
 
@@ -2112,10 +2142,10 @@ class LiquidGlassImeService : InputMethodService() {
     private fun createClipboardPanel(): View {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(9), dp(7), dp(9), dp(9))
-            // Unified glass identity — the wine slab is gone (user: "مش عجبني
-            // شكل الحافظة"): same dark glass card as every other panel.
-            background = glassPanelDrawable(dp(16), false)
+            setPadding(dp(8), dp(6), dp(8), dp(8))
+            // One continuous sheet with the keyboard: on Honor the panel is
+            // clear so the SAME window glass reads through — nothing stacked.
+            background = panelSurface(16, false)
         }
         HonorGlassBridge.applyBodyMaterial(panel, 16)
         fun sectionLabel(label: String) = TextView(this).apply {
@@ -2125,79 +2155,370 @@ class LiquidGlassImeService : InputMethodService() {
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setPadding(dp(3), dp(7), dp(3), dp(3))
         }
+        fun mini(glyph: String, desc: String = glyph, onClick: () -> Unit): TextView =
+            makeActionButton(glyph) { onClick() }.apply {
+                contentDescription = desc
+                textSize = 11f
+                maxLines = 1
+                setPadding(dp(7), dp(4), dp(7), dp(4))
+            }
+
+        val snippetPrefs = getSharedPreferences("mozera_saved_snippets", MODE_PRIVATE)
+        val smartOn = KeyboardPrefs.isSmartClipboardEnabled(this)
+        val query = clipboardSearchQuery?.trim().orEmpty()
+        fun matches(text: String): Boolean =
+            query.isEmpty() || text.contains(query, ignoreCase = true)
+
+        // ---------- header: title + the four top-right icon shapes ----------
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         header.addView(TextView(this).apply {
-            text = "الحافظة الذكية"
+            text = "الحافظة"
             setTextColor(getColor(R.color.mozera_text_primary))
             textSize = 14f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-        }, LinearLayout.LayoutParams(0, dp(38), 1f))
-        header.addView(makeClipboardActionButton("⌕") {
-            showClipboardSearchDialog()
-        }.apply {
-            contentDescription = "البحث في الحافظة"
-        }, LinearLayout.LayoutParams(dp(38), dp(36)).apply { rightMargin = dp(4) })
-        header.addView(makeClipboardActionButton("＋") { saveSelectedSnippet() }.apply {
-            contentDescription = "حفظ النص المحدد"
-        }, LinearLayout.LayoutParams(dp(38), dp(36)).apply { rightMargin = dp(4) })
-        header.addView(makeClipboardActionButton("×") {
-            isClipboardPanelVisible = false
+        }, LinearLayout.LayoutParams(0, dp(36), 1f))
+        header.addView(mini("⌕", "البحث في الحافظة", onClick =  {
+            clipboardSearchQuery = if (clipboardSearchQuery == null) "" else null
+            clipboardPendingMove = null
             setInputView(onCreateInputView())
-        }, LinearLayout.LayoutParams(dp(36), dp(36)))
+        }), LinearLayout.LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(3) })
+        header.addView(mini(if (clipboardSortNewest) "⇅" else "⇵", "ترتيب العناصر", onClick =  {
+            clipboardSortNewest = !clipboardSortNewest
+            setInputView(onCreateInputView())
+        }), LinearLayout.LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(3) })
+        header.addView(mini("▤", "المجلدات", onClick =  {
+            clipboardManageFolders = !clipboardManageFolders
+            clipboardAddingFolder = false
+            setInputView(onCreateInputView())
+        }), LinearLayout.LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(3) })
+        header.addView(mini(if (clipboardClearArmed) "تأكيد؟" else "🗑", "مسح النسخ الحديثة", onClick =  {
+            if (!clipboardClearArmed) {
+                clipboardClearArmed = true
+                setInputView(onCreateInputView())
+            } else {
+                val historyPrefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
+                historyPrefs.edit().putString("text_history_v2", "").apply()
+                clipboardClearArmed = false
+                showToolbarMessage("تم مسح النسخ الحديثة. المحفوظة كما هي.")
+                setInputView(onCreateInputView())
+            }
+        }), LinearLayout.LayoutParams(if (clipboardClearArmed) dp(64) else dp(34), dp(34)))
         panel.addView(header)
 
+        // ---------- inline search (no dialogs — AlertDialog never opens in IME) ----------
+        if (clipboardSearchQuery != null) {
+            val field = EditText(this).apply {
+                hint = "ابحث في النصوص والصور…"
+                setSingleLine(true)
+                setText(clipboardSearchQuery)
+                setTextColor(getColor(R.color.mozera_text_primary))
+                setHintTextColor(getColor(R.color.mozera_text_secondary))
+                textSize = 13f
+                setPadding(dp(9), dp(4), dp(9), dp(4))
+                background = glassKeyDrawable(false, false)
+                addTextChangedListener(object : android.text.TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
+                        clipboardSearchQuery = s?.toString().orEmpty()
+                    }
+                    override fun afterTextChanged(s: android.text.Editable?) {
+                        clipboardSearchRebuild?.let { handler.removeCallbacks(it) }
+                        val rebuild = Runnable {
+                            if (isClipboardPanelVisible) setInputView(onCreateInputView())
+                        }
+                        clipboardSearchRebuild = rebuild
+                        handler.postDelayed(rebuild, 350)
+                    }
+                })
+            }
+            clipboardSearchField = field
+            panel.addView(field, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)))
+        }
+
+        // ---------- folders strip: standalone at the very top ----------
+        val folders = ClipboardFolderPolicy.sanitizeFolders(
+            snippetPrefs.getStringSet("folders", emptySet()) ?: emptySet()
+        ).toList()
+        val assignments = getSnippetFolderAssignments()
+        val activeFolder = snippetPrefs.getString("active_folder", "*") ?: "*"
+        val folderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        (listOf("*") + folders).forEach { folder ->
+            val label = if (folder == "*") "الكل" else folder
+            folderRow.addView(mini((if (activeFolder == folder) "✓ " else "") + label, onClick =  {
+                snippetPrefs.edit().putString("active_folder", folder).apply()
+                clipboardPendingMove = null
+                clipboardEditingSnippet = null
+                setInputView(onCreateInputView())
+            }), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+                leftMargin = dp(2)
+                rightMargin = dp(2)
+            })
+        }
+        folderRow.addView(mini("＋ حفظ المحدد", onClick =  { saveSelectedSnippet() }),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+                leftMargin = dp(4)
+                rightMargin = dp(2)
+            })
+        panel.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(folderRow)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)))
+
+        // ---------- folder manage / add row (inline, replaces dead dialogs) ----------
+        if (clipboardManageFolders || clipboardAddingFolder) {
+            val addRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val nameField = EditText(this).apply {
+                hint = "اسم مجلد جديد"
+                setSingleLine(true)
+                setTextColor(getColor(R.color.mozera_text_primary))
+                setHintTextColor(getColor(R.color.mozera_text_secondary))
+                textSize = 13f
+                setPadding(dp(9), dp(4), dp(9), dp(4))
+                background = glassKeyDrawable(false, false)
+            }
+            addRow.addView(nameField, LinearLayout.LayoutParams(0, dp(34), 1f))
+            addRow.addView(mini("إضافة", onClick =  {
+                val name = ClipboardFolderPolicy.normalizeFolder(nameField.text?.toString().orEmpty())
+                if (name.isBlank()) {
+                    showToolbarMessage("اكتب اسمًا صالحًا للمجلد.")
+                } else {
+                    val updated = ClipboardFolderPolicy.sanitizeFolders(
+                        (snippetPrefs.getStringSet("folders", emptySet()) ?: emptySet()) + name
+                    )
+                    snippetPrefs.edit().putStringSet("folders", updated).apply()
+                    clipboardAddingFolder = false
+                    showToolbarMessage("تمت إضافة مجلد «$name».")
+                    setInputView(onCreateInputView())
+                }
+            }), LinearLayout.LayoutParams(dp(64), dp(34)).apply { leftMargin = dp(4) })
+            panel.addView(addRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)))
+            if (clipboardManageFolders) {
+                val manageRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                folders.filter { it != ClipboardFolderPolicy.DEFAULT_FOLDER }.forEach { folder ->
+                    manageRow.addView(mini("✕ $folder", onClick =  {
+                        val remaining = folders.toMutableSet().apply { remove(folder) }
+                        val moved = getSnippetFolderAssignments().mapValues { (_, value) ->
+                            if (value == folder) ClipboardFolderPolicy.DEFAULT_FOLDER else value
+                        }
+                        snippetPrefs.edit()
+                            .putStringSet("folders", ClipboardFolderPolicy.sanitizeFolders(remaining))
+                            .putStringSet("folder_assignments", ClipboardFolderPolicy.encodeAssignments(moved))
+                            .apply()
+                        if (activeFolder == folder) {
+                            snippetPrefs.edit().putString("active_folder", "*").apply()
+                        }
+                        showToolbarMessage("حُذف مجلد «$folder» ونُقلت نصوصه إلى عام.")
+                        setInputView(onCreateInputView())
+                    }), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+                        leftMargin = dp(2)
+                        rightMargin = dp(2)
+                    })
+                }
+                panel.addView(HorizontalScrollView(this).apply {
+                    isHorizontalScrollBarEnabled = false
+                    addView(manageRow)
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)))
+            } else {
+                panel.addView(mini("＋ مجلد جديد", onClick =  {
+                    clipboardAddingFolder = true
+                    setInputView(onCreateInputView())
+                }), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)))
+            }
+        } else if (clipboardAddingFolder.not() && !clipboardManageFolders) {
+            // quick affordance when manage is off: long strip already has ＋
+        }
+
+        if (!smartOn) {
+            panel.addView(sectionLabel("الحفظ الذكي مطفأ — فعّله من الإعدادات ليعمل كل شيء هنا"))
+        }
+
+        val historyPrefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
+
+        // ---------- الأحدث: only the fresh stuff, card style ----------
+        panel.addView(sectionLabel(if (query.isEmpty()) "الأحدث" else "نتائج البحث"))
         val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
         val currentClip = if (clipboard.hasPrimaryClip()) {
             clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
         } else ""
-        panel.addView(sectionLabel("آخر عنصر منسوخ"))
-        if (currentClip.isBlank()) {
-            panel.addView(TextView(this).apply {
-                text = "الحافظة فارغة حاليًا"
-                setTextColor(getColor(R.color.mozera_text_secondary))
-                textSize = 11f
-                setPadding(dp(4), dp(4), dp(4), dp(5))
-            })
-        } else {
-            panel.addView(makeClipboardActionButton(currentClip.take(100)) {
-                currentInputConnection?.commitText(currentClip, 1)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)))
+        var newestRendered = false
+        if (currentClip.isNotBlank() && matches(currentClip)) {
+            newestRendered = true
+            val body = TextView(this).apply {
+                text = currentClip.take(160)
+                setTextColor(getColor(R.color.mozera_text_primary))
+                textSize = 12.5f
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(dp(9), dp(7), dp(9), dp(7))
+                background = glassKeyDrawable(false, false)
+                setOnClickListener { currentInputConnection?.commitText(currentClip, 1) }
+            }
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, dp(3), 0, dp(6))
+            }
+            actions.addView(mini("📌 حفظ", onClick =  {
+                val items = (snippetPrefs.getStringSet("items", emptySet()) ?: emptySet()).toMutableSet()
+                items.add(currentClip.take(4000))
+                snippetPrefs.edit().putStringSet("items", items).apply()
+                ensureSnippetFolder(currentClip.take(4000))
+                showToolbarMessage("تم حفظ النص في المحفوظة.")
+                setInputView(onCreateInputView())
+            }))
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(body)
+                addView(actions)
+            }
+            panel.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
 
-        if (KeyboardPrefs.isSmartClipboardEnabled(this)) {
-            val history = ClipboardHistoryCodec.decode(
-                getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
-                    .getString("text_history_v2", "").orEmpty()
-            ).take(10)
-            panel.addView(sectionLabel("نسخ حديثة — اضغط للإدراج، ومطولًا للحفظ"))
-            if (history.isEmpty()) {
-                panel.addView(TextView(this).apply {
-                    text = "ستظهر هنا النصوص التي تنسخها."
-                    setTextColor(getColor(R.color.mozera_text_secondary))
-                    textSize = 11f
-                })
-            } else {
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
+        val historyAll = ClipboardHistoryCodec.decode(
+            historyPrefs.getString("text_history_v2", "").orEmpty()
+        )
+        val history = historyAll.filter { matches(it) }
+            .let { if (clipboardSortNewest) it else it.reversed() }
+            .take(if (query.isEmpty()) 6 else 20)
+        history.forEach { entry ->
+            newestRendered = true
+            val body = TextView(this).apply {
+                text = entry.take(160)
+                setTextColor(getColor(R.color.mozera_text_primary))
+                textSize = 12.5f
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(dp(9), dp(7), dp(9), dp(7))
+                background = glassKeyDrawable(false, false)
+                setOnClickListener { currentInputConnection?.commitText(entry, 1) }
+            }
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, dp(3), 0, dp(6))
+            }
+            actions.addView(mini("📌 حفظ", onClick =  {
+                val items = (snippetPrefs.getStringSet("items", emptySet()) ?: emptySet()).toMutableSet()
+                items.add(entry)
+                snippetPrefs.edit().putStringSet("items", items).apply()
+                ensureSnippetFolder(entry)
+                showToolbarMessage("تم حفظ النص في المحفوظة.")
+                setInputView(onCreateInputView())
+            }))
+            actions.addView(mini("🗑", onClick =  {
+                val kept = historyAll.filterNot { it == entry }
+                historyPrefs.edit()
+                    .putString("text_history_v2", ClipboardHistoryCodec.encode(kept))
+                    .apply()
+                setInputView(onCreateInputView())
+            }))
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(body)
+                addView(actions)
+            }
+            panel.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        if (!newestRendered && query.isEmpty()) {
+            panel.addView(TextView(this).apply {
+                text = "ستظهر هنا النصوص التي تنسخها."
+                setTextColor(getColor(R.color.mozera_text_secondary))
+                textSize = 11f
+                setPadding(dp(4), dp(2), dp(4), dp(6))
+            })
+        }
+
+        // ---------- الصور: every tile carries pin / insert / delete ----------
+        if (smartOn) {
+            val imageNames = (historyPrefs.getStringSet("images", emptySet()) ?: emptySet())
+                .filter { java.io.File(java.io.File(filesDir, "clipboard-images"), it).length() > 1024 }
+                .let { names ->
+                    val pinned = historyPrefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
+                    names.sortedWith(compareByDescending<String> { it in pinned }.thenByDescending { it })
                 }
-                history.forEach { entry ->
-                    val item = makeClipboardActionButton(entry.take(52)) {
-                        currentInputConnection?.commitText(entry, 1)
+                .take(6)
+            if (imageNames.isNotEmpty()) {
+                panel.addView(sectionLabel("الصور"))
+                val grid = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.TOP
+                }
+                val imageDir = java.io.File(filesDir, "clipboard-images")
+                imageNames.forEach { name ->
+                    val file = java.io.File(imageDir, name)
+                    if (!file.exists()) return@forEach
+                    val thumb = ImageView(this).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        setPadding(dp(12), dp(12), dp(12), dp(12))
+                        background = GradientDrawable().apply {
+                            cornerRadius = dp(9).toFloat()
+                            setColor(Color.argb(0x30, 0x10, 0x12, 0x18))
+                            setStroke(dp(1), Color.argb(0x55, 0xFF, 0xFF, 0xFF))
+                        }
+                        setImageResource(android.R.drawable.ic_menu_gallery)
+                        imageTintList = android.content.res.ColorStateList.valueOf(
+                            getColor(R.color.mozera_accent_soft)
+                        )
+                        contentDescription = "صورة من الحافظة"
+                        setOnClickListener { insertClipboardImage(file) }
                     }
-                    item.setOnLongClickListener {
-                        val savedPrefs = getSharedPreferences("mozera_saved_snippets", MODE_PRIVATE)
-                        val saved = (savedPrefs.getStringSet("items", emptySet()) ?: emptySet()).toMutableSet()
-                        saved.add(entry)
-                        savedPrefs.edit().putStringSet("items", saved).apply()
-                        ensureSnippetFolder(entry)
-                        showToolbarMessage("تم حفظ النص.")
-                        true
+                    imageExecutor.execute {
+                        val bm = decodeSampledBitmap(file.absolutePath, dp(56), dp(56))
+                        thumb.post {
+                            if (bm != null) {
+                                thumb.imageTintList = null
+                                thumb.setPadding(0, 0, 0, 0)
+                                thumb.scaleType = ImageView.ScaleType.CENTER_CROP
+                                thumb.setImageBitmap(bm)
+                            }
+                        }
                     }
-                    row.addView(item, LinearLayout.LayoutParams(dp(158), dp(38)).apply {
+                    val pinned = historyPrefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
+                    val tileActions = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER
+                    }
+                    tileActions.addView(mini(if (name in pinned) "★" else "☆", onClick =  {
+                        val updated = (historyPrefs.getStringSet("pinned_images", emptySet()) ?: emptySet()).toMutableSet()
+                        if (!updated.add(name)) updated.remove(name)
+                        historyPrefs.edit().putStringSet("pinned_images", updated).apply()
+                        setInputView(onCreateInputView())
+                    }), LinearLayout.LayoutParams(0, dp(28), 1f))
+                    tileActions.addView(mini("⧉", onClick =  {
+                        insertClipboardImage(file)
+                    }), LinearLayout.LayoutParams(0, dp(28), 1f))
+                    tileActions.addView(mini("🗑", onClick =  {
+                        val remaining = (historyPrefs.getStringSet("images", emptySet()) ?: emptySet())
+                            .toMutableSet().apply { remove(name) }
+                        val remainingPinned = (historyPrefs.getStringSet("pinned_images", emptySet()) ?: emptySet())
+                            .toMutableSet().apply { remove(name) }
+                        historyPrefs.edit().putStringSet("images", remaining)
+                            .putStringSet("pinned_images", remainingPinned).apply()
+                        file.delete()
+                        setInputView(onCreateInputView())
+                    }), LinearLayout.LayoutParams(0, dp(28), 1f))
+                    val tile = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER
+                        setPadding(dp(2), dp(2), dp(2), dp(2))
+                        background = glassKeyDrawable(false, false)
+                        addView(thumb, LinearLayout.LayoutParams(dp(58), dp(58)))
+                        addView(tileActions, LinearLayout.LayoutParams(dp(64), dp(30)))
+                    }
+                    grid.addView(tile, LinearLayout.LayoutParams(dp(68), dp(94)).apply {
                         leftMargin = dp(3)
                         rightMargin = dp(3)
                     })
@@ -2205,173 +2526,17 @@ class LiquidGlassImeService : InputMethodService() {
                 panel.addView(HorizontalScrollView(this).apply {
                     isHorizontalScrollBarEnabled = false
                     overScrollMode = View.OVER_SCROLL_NEVER
-                    addView(row)
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)))
+                    addView(grid)
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(100)))
             }
-        }
-
-        // Images in the panel, Gboard-style: copied pictures and imported
-        // screenshots as a real thumbnail row — tap to insert into the field.
-        val imageNames = (getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
-            .getStringSet("images", emptySet()) ?: emptySet())
-            .filter { java.io.File(java.io.File(filesDir, "clipboard-images"), it).length() > 1024 }
-            .sortedDescending().take(8)
-        if (imageNames.isNotEmpty()) {
-            panel.addView(sectionLabel("الصور"))
-            val grid = LinearLayout(this).apply {
+            val importRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
             }
-            val imageDir = java.io.File(filesDir, "clipboard-images")
-            imageNames.forEach { name ->
-                val file = java.io.File(imageDir, name)
-                if (!file.exists()) return@forEach
-                val thumb = ImageView(this).apply {
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                    setPadding(dp(14), dp(14), dp(14), dp(14))
-                    background = GradientDrawable().apply {
-                        cornerRadius = dp(10).toFloat()
-                        setColor(Color.argb(0x30, 0x10, 0x12, 0x18))
-                        setStroke(dp(1), Color.argb(0x55, 0xFF, 0xFF, 0xFF))
-                    }
-                    // Dark placeholder — a light icon on faint fill read as a
-                    // solid white tile ("المشكلة زي ما هي").
-                    setImageResource(android.R.drawable.ic_menu_gallery)
-                    imageTintList = android.content.res.ColorStateList.valueOf(
-                        getColor(R.color.mozera_accent_soft)
-                    )
-                    contentDescription = "صورة من الحافظة"
-                    setOnClickListener { insertClipboardImage(file) }
-                }
-                imageExecutor.execute {
-                    val bm = decodeSampledBitmap(file.absolutePath, dp(64), dp(64))
-                    thumb.post {
-                        if (bm != null) {
-                            thumb.imageTintList = null
-                            thumb.setPadding(0, 0, 0, 0)
-                            thumb.scaleType = ImageView.ScaleType.CENTER_CROP
-                            thumb.setImageBitmap(bm)
-                        }
-                    }
-                }
-                grid.addView(thumb, LinearLayout.LayoutParams(dp(64), dp(64)).apply {
-                    leftMargin = dp(4)
-                    rightMargin = dp(4)
-                })
-            }
-            panel.addView(HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                overScrollMode = View.OVER_SCROLL_NEVER
-                addView(grid)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(72)))
-        }
-
-        val snippetPrefs = getSharedPreferences("mozera_saved_snippets", MODE_PRIVATE)
-        val pinnedSnippets = snippetPrefs.getStringSet("pinned", emptySet()) ?: emptySet()
-        val allSaved = (snippetPrefs.getStringSet("items", emptySet()) ?: emptySet())
-            .sortedWith(compareByDescending<String> { it in pinnedSnippets }.thenBy { it })
-        val folders = ClipboardFolderPolicy.sanitizeFolders(
-            snippetPrefs.getStringSet("folders", emptySet()) ?: emptySet()
-        ).toList()
-        val assignments = getSnippetFolderAssignments()
-        val activeFolder = snippetPrefs.getString("active_folder", "*") ?: "*"
-        val saved = ClipboardFolderPolicy.filterByFolder(
-            allSaved, assignments, activeFolder.takeUnless { it == "*" }
-        )
-        panel.addView(sectionLabel("النصوص المحفوظة"))
-        panel.addView(makeClipboardActionButton("▤  إدارة المجلدات والتصنيفات") {
-            showClipboardFolderManager()
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)))
-        panel.addView(sectionLabel("المجلدات"))
-        val folderRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        (listOf("*") + folders).forEach { folder ->
-            val label = if (folder == "*") "الكل" else folder
-            folderRow.addView(makeClipboardActionButton(
-                (if (activeFolder == folder) "✓ " else "") + label
-            ) {
-                snippetPrefs.edit().putString("active_folder", folder).apply()
-                setInputView(onCreateInputView())
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply {
-                leftMargin = dp(3)
-                rightMargin = dp(3)
-            })
-        }
-        panel.addView(HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(folderRow)
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)))
-        panel.addView(sectionLabel("اضغط لإدراج النص، واستخدم أدواته لتعديله أو تصنيفه أو تثبيته"))
-        if (saved.isEmpty()) {
-            panel.addView(TextView(this).apply {
-                text = "لا توجد نصوص محفوظة حتى الآن."
-                setTextColor(getColor(R.color.mozera_text_secondary))
-                textSize = 11f
-            })
-        } else {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            saved.take(12).forEach { snippet ->
-                val tile = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-                val item = makeClipboardActionButton(snippet.take(44)) {
-                    currentInputConnection?.commitText(snippet, 1)
-                }
-                item.setOnLongClickListener {
-                    val remaining = (snippetPrefs.getStringSet("items", emptySet()) ?: emptySet())
-                        .toMutableSet().apply { remove(snippet) }
-                    val remainingPinned = (snippetPrefs.getStringSet("pinned", emptySet()) ?: emptySet())
-                        .toMutableSet().apply { remove(snippet) }
-                    val assignments = getSnippetFolderAssignments().toMutableMap().apply { remove(snippet) }
-                    snippetPrefs.edit().putStringSet("items", remaining)
-                        .putStringSet("pinned", remainingPinned)
-                        .putStringSet("folder_assignments", ClipboardFolderPolicy.encodeAssignments(assignments)).apply()
-                    setInputView(onCreateInputView())
-                    true
-                }
-                tile.addView(item, LinearLayout.LayoutParams(0, dp(38), 1f))
-                tile.addView(makeClipboardActionButton("✎") {
-                    showEditSavedSnippetDialog(snippet)
-                }, LinearLayout.LayoutParams(dp(34), dp(38)).apply { leftMargin = dp(3) })
-                tile.addView(makeClipboardActionButton("▤") {
-                    showSnippetFolderDialog(snippet)
-                }, LinearLayout.LayoutParams(dp(34), dp(38)).apply { leftMargin = dp(3) })
-                tile.addView(makeClipboardActionButton(if (snippet in pinnedSnippets) "★" else "☆") {
-                    val updated = (snippetPrefs.getStringSet("pinned", emptySet()) ?: emptySet()).toMutableSet()
-                    if (!updated.add(snippet)) updated.remove(snippet)
-                    snippetPrefs.edit().putStringSet("pinned", updated).apply()
-                    setInputView(onCreateInputView())
-                }, LinearLayout.LayoutParams(dp(34), dp(38)).apply { leftMargin = dp(3) })
-                row.addView(tile, LinearLayout.LayoutParams(dp(250), dp(40)).apply {
-                    leftMargin = dp(3)
-                    rightMargin = dp(3)
-                })
-            }
-            panel.addView(HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                overScrollMode = View.OVER_SCROLL_NEVER
-                addView(row)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
-        }
-
-        if (KeyboardPrefs.isSmartClipboardEnabled(this)) {
-            panel.addView(sectionLabel("الصور المحفوظة"))
-            val imagePrefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
-            val pinnedImages = imagePrefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
-            val imageFiles = (imagePrefs.getStringSet("images", emptySet()) ?: emptySet())
-                .sortedWith(compareByDescending<String> { it in pinnedImages }.thenBy { it })
-            panel.addView(makeClipboardActionButton("＋ استيراد صورة من الحافظة الحالية") {
+            importRow.addView(mini("＋ استيراد من الحافظة", onClick =  {
                 val clipUri = (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
                     .primaryClip?.getItemAt(0)?.uri
-                if (clipUri == null) {
-                    showToolbarMessage("انسخ صورة أولاً، أو اختر صورة من الجهاز.")
-                } else {
+                if (clipUri == null) showToolbarMessage("انسخ صورة أولاً، أو اختر صورة من الجهاز.")
+                else {
                     imageExecutor.execute {
                         val saved = runCatching {
                             saveClipboardImage(clipUri, forceImport = true)
@@ -2381,97 +2546,204 @@ class LiquidGlassImeService : InputMethodService() {
                         }
                     }
                 }
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)))
-            if (imageFiles.isEmpty()) {
-                panel.addView(makeClipboardActionButton("＋ إضافة صورة من الجهاز") {
-                    startActivity(Intent(this, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        putExtra("pick_clipboard_image", true)
-                    })
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)))
-            } else {
-                val imageRow = LinearLayout(this).apply {
+            }), LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(3) })
+            importRow.addView(mini("＋ من الجهاز", onClick =  {
+                startActivity(Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra("pick_clipboard_image", true)
+                })
+            }), LinearLayout.LayoutParams(0, dp(34), 1f))
+            panel.addView(importRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)))
+        }
+
+        // ---------- المحفوظة: pin / edit / delete (+ move inside folders) ----------
+        val pinnedSnippets = snippetPrefs.getStringSet("pinned", emptySet()) ?: emptySet()
+        val allSaved = (snippetPrefs.getStringSet("items", emptySet()) ?: emptySet()).toList()
+        val saved = ClipboardFolderPolicy.filterByFolder(
+            allSaved, assignments, activeFolder.takeUnless { it == "*" }
+        ).filter { matches(it) }
+            .sortedWith(
+                compareByDescending<String> { it in pinnedSnippets }.let { base ->
+                    if (clipboardSortNewest) base.thenByDescending { it } else base.thenBy { it }
+                }
+            )
+        if (smartOn || allSaved.isNotEmpty()) {
+            panel.addView(sectionLabel(
+                if (activeFolder != "*") "المحفوظة في «$activeFolder»" else "المحفوظة"
+            ))
+        }
+        if (saved.isEmpty() && allSaved.isNotEmpty() && activeFolder != "*") {
+            panel.addView(TextView(this).apply {
+                text = "لا عناصر في هذا المجلد بعد — استخدم ⇄ لنقل العناصر إليه."
+                setTextColor(getColor(R.color.mozera_text_secondary))
+                textSize = 11f
+                setPadding(dp(4), dp(2), dp(4), dp(6))
+            })
+        }
+        saved.forEach { item ->
+            if (clipboardEditingSnippet == item) {
+                val editor = EditText(this).apply {
+                    setText(item)
+                    setTextColor(getColor(R.color.mozera_text_primary))
+                    textSize = 12.5f
+                    maxLines = 4
+                    setPadding(dp(9), dp(6), dp(9), dp(6))
+                    background = glassKeyDrawable(false, false)
+                }
+                val editActions = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                    setPadding(0, dp(3), 0, dp(6))
+                }
+                editActions.addView(mini("حفظ", onClick =  {
+                    val newText = editor.text?.toString()?.trim().orEmpty()
+                    if (newText.isBlank()) {
+                        showToolbarMessage("النص فارغ.")
+                        return@mini
+                    }
+                    val items = (snippetPrefs.getStringSet("items", emptySet()) ?: emptySet()).toMutableSet()
+                    val wasPinned = item in pinnedSnippets
+                    val folderOf = ClipboardFolderPolicy.folderFor(assignments, item)
+                    items.remove(item)
+                    items.add(newText)
+                    val nextAssignments = ClipboardFolderPolicy.assign(
+                        getSnippetFolderAssignments().minus(item), newText, folderOf
+                    )
+                    val nextPinned = pinnedSnippets.toMutableSet().apply {
+                        remove(item)
+                        if (wasPinned) add(newText)
+                    }
+                    snippetPrefs.edit()
+                        .putStringSet("items", items)
+                        .putStringSet("folder_assignments", ClipboardFolderPolicy.encodeAssignments(nextAssignments))
+                        .putStringSet("pinned", nextPinned)
+                        .apply()
+                    clipboardEditingSnippet = null
+                    showToolbarMessage("تم تعديل النص.")
+                    setInputView(onCreateInputView())
+                }))
+                editActions.addView(mini("إلغاء", onClick =  {
+                    clipboardEditingSnippet = null
+                    setInputView(onCreateInputView())
+                }))
+                val editCard = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(editor)
+                    addView(editActions)
+                }
+                panel.addView(editCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                return@forEach
+            }
+
+            val body = TextView(this).apply {
+                text = item.take(160)
+                setTextColor(getColor(R.color.mozera_text_primary))
+                textSize = 12.5f
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(dp(9), dp(7), dp(9), dp(7))
+                background = glassKeyDrawable(false, false)
+                setOnClickListener { currentInputConnection?.commitText(item, 1) }
+            }
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, dp(3), 0, dp(6))
+            }
+            actions.addView(mini(if (item in pinnedSnippets) "★" else "☆", onClick =  {
+                val updated = pinnedSnippets.toMutableSet()
+                if (!updated.add(item)) updated.remove(item)
+                snippetPrefs.edit().putStringSet("pinned", updated).apply()
+                setInputView(onCreateInputView())
+            }))
+            actions.addView(mini("✎", onClick =  {
+                clipboardEditingSnippet = item
+                setInputView(onCreateInputView())
+            }))
+            if (activeFolder != "*" || clipboardPendingMove != null) {
+                actions.addView(mini("⇄", onClick =  {
+                    clipboardPendingMove = if (clipboardPendingMove == item) null else item
+                    setInputView(onCreateInputView())
+                }))
+            }
+            actions.addView(mini("🗑", onClick =  {
+                val items = (snippetPrefs.getStringSet("items", emptySet()) ?: emptySet()).toMutableSet()
+                items.remove(item)
+                snippetPrefs.edit()
+                    .putStringSet("items", items)
+                    .putStringSet("pinned", pinnedSnippets.toMutableSet().apply { remove(item) })
+                    .putStringSet(
+                        "folder_assignments",
+                        ClipboardFolderPolicy.encodeAssignments(getSnippetFolderAssignments().minus(item))
+                    )
+                    .apply()
+                setInputView(onCreateInputView())
+            }))
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(body)
+                addView(actions)
+            }
+            panel.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            // Inline move: pick the destination folder right under the card.
+            if (clipboardPendingMove == item) {
+                val moveRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(4), 0, dp(4), dp(6))
                 }
-                imageFiles.take(5).forEach { value ->
-                    val imageFile = File(File(filesDir, "clipboard-images"), value)
-                    if (!imageFile.exists() || imageFile.length() <= 1024) return@forEach
-                    val tile = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        gravity = Gravity.CENTER
-                        setPadding(dp(2), dp(2), dp(2), dp(2))
-                        background = glassKeyDrawable(false, false)
-                    }
-                    val preview = ImageView(this).apply {
-                        scaleType = ImageView.ScaleType.FIT_CENTER
-                        setPadding(dp(14), dp(14), dp(14), dp(14))
-                        background = GradientDrawable().apply {
-                            cornerRadius = dp(8).toFloat()
-                            setColor(Color.argb(0x30, 0x10, 0x12, 0x18))
-                        }
-                        setImageResource(android.R.drawable.ic_menu_gallery)
-                        imageTintList = android.content.res.ColorStateList.valueOf(
-                            getColor(R.color.mozera_accent_soft)
-                        )
-                        contentDescription = "صورة محفوظة في الحافظة الذكية"
-                        setOnClickListener { insertClipboardImage(value) }
-                        setOnLongClickListener {
-                            val remaining = (imagePrefs.getStringSet("images", emptySet()) ?: emptySet())
-                                .toMutableSet().apply { remove(value) }
-                            val remainingPinned = (imagePrefs.getStringSet("pinned_images", emptySet()) ?: emptySet())
-                                .toMutableSet().apply { remove(value) }
-                            imagePrefs.edit().putStringSet("images", remaining)
-                                .putStringSet("pinned_images", remainingPinned).apply()
-                            imageFile.delete()
-                            setInputView(onCreateInputView())
-                            true
-                        }
-                    }
-                    imageExecutor.execute {
-                        val bm = loadClipboardThumbnail(imageFile)
-                        preview.post {
-                            if (bm != null) {
-                                preview.imageTintList = null
-                                preview.setPadding(0, 0, 0, 0)
-                                preview.scaleType = ImageView.ScaleType.CENTER_CROP
-                                preview.setImageBitmap(bm)
-                            }
-                        }
-                    }
-                    tile.addView(preview, LinearLayout.LayoutParams(dp(64), dp(64)))
-                    tile.addView(makeClipboardActionButton(if (value in pinnedImages) "★" else "☆") {
-                        val updated = (imagePrefs.getStringSet("pinned_images", emptySet()) ?: emptySet()).toMutableSet()
-                        if (!updated.add(value)) updated.remove(value)
-                        imagePrefs.edit().putStringSet("pinned_images", updated).apply()
+                moveRow.addView(TextView(this).apply {
+                    text = "نقل إلى:"
+                    setTextColor(getColor(R.color.mozera_accent_soft))
+                    textSize = 11f
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)))
+                folders.forEach { folder ->
+                    moveRow.addView(mini(folder, onClick =  {
+                        snippetPrefs.edit().putStringSet(
+                            "folder_assignments",
+                            ClipboardFolderPolicy.encodeAssignments(
+                                ClipboardFolderPolicy.assign(getSnippetFolderAssignments(), item, folder)
+                            )
+                        ).apply()
+                        clipboardPendingMove = null
+                        showToolbarMessage("تم النقل إلى «$folder».")
                         setInputView(onCreateInputView())
-                    }, LinearLayout.LayoutParams(dp(64), dp(28)).apply { topMargin = dp(2) })
-                    imageRow.addView(tile, LinearLayout.LayoutParams(dp(72), dp(98)).apply {
-                        leftMargin = dp(3)
-                        rightMargin = dp(3)
+                    }), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply {
+                        leftMargin = dp(2)
+                        rightMargin = dp(2)
                     })
                 }
                 panel.addView(HorizontalScrollView(this).apply {
                     isHorizontalScrollBarEnabled = false
-                    addView(imageRow)
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(102)))
-                panel.addView(makeClipboardActionButton("＋ إضافة صورة أخرى") {
-                    startActivity(Intent(this, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        putExtra("pick_clipboard_image", true)
-                    })
+                    addView(moveRow)
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)))
             }
         }
+        if (saved.isEmpty() && activeFolder == "*" && allSaved.isEmpty()) {
+            panel.addView(TextView(this).apply {
+                text = "اضغط 📌 على أي نص لحفظه هنا."
+                setTextColor(getColor(R.color.mozera_text_secondary))
+                textSize = 11f
+                setPadding(dp(4), dp(2), dp(4), dp(6))
+            })
+        }
+
+        // Refocus the live search field after a rebuild so typing continues.
+        clipboardSearchField?.let { field ->
+            field.post {
+                field.requestFocus()
+                field.setSelection(field.text?.length ?: 0)
+            }
+        }
+
         return ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
+            isFillViewport = true
             addView(panel, ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(190)
-            )
         }
     }
 
@@ -2492,212 +2764,6 @@ class LiquidGlassImeService : InputMethodService() {
         )
         prefs.edit().putStringSet("folders", folders)
             .putStringSet("folder_assignments", ClipboardFolderPolicy.encodeAssignments(assignments)).apply()
-    }
-
-    private fun showSnippetFolderDialog(snippet: String) {
-        val prefs = getSharedPreferences("mozera_saved_snippets", MODE_PRIVATE)
-        val folders = ClipboardFolderPolicy.sanitizeFolders(
-            prefs.getStringSet("folders", emptySet()) ?: emptySet()
-        ).toList()
-        val assignments = getSnippetFolderAssignments()
-        val selected = folders.indexOf(ClipboardFolderPolicy.folderFor(assignments, snippet)).coerceAtLeast(0)
-        AlertDialog.Builder(this).setTitle("تصنيف النص المحفوظ")
-            .setSingleChoiceItems(folders.toTypedArray(), selected) { dialog, which ->
-                val updated = ClipboardFolderPolicy.assign(assignments, snippet, folders[which])
-                prefs.edit().putStringSet("folder_assignments", ClipboardFolderPolicy.encodeAssignments(updated)).apply()
-                dialog.dismiss()
-                if (isInputViewShown) setInputView(onCreateInputView())
-            }
-            .setNeutralButton("＋ مجلد جديد") { _, _ -> showAddClipboardFolderDialog(snippet) }
-            .setNegativeButton("إغلاق", null).show()
-    }
-
-    private fun showAddClipboardFolderDialog(assignSnippet: String? = null) {
-        val editor = EditText(this).apply {
-            hint = "اسم المجلد"
-            setSingleLine(true)
-        }
-        AlertDialog.Builder(this).setTitle("إضافة مجلد للحافظة")
-            .setView(editor)
-            .setNegativeButton("إلغاء", null)
-            .setPositiveButton("إضافة") { _, _ ->
-                val name = ClipboardFolderPolicy.normalizeFolder(editor.text?.toString().orEmpty())
-                if (name.isBlank()) {
-                    showToolbarMessage("اكتب اسمًا صالحًا للمجلد.")
-                    return@setPositiveButton
-                }
-                val prefs = getSharedPreferences("mozera_saved_snippets", MODE_PRIVATE)
-                val folders = ClipboardFolderPolicy.sanitizeFolders(
-                    (prefs.getStringSet("folders", emptySet()) ?: emptySet()) + name
-                )
-                val assignments = if (assignSnippet != null) {
-                    ClipboardFolderPolicy.assign(getSnippetFolderAssignments(), assignSnippet, name)
-                } else getSnippetFolderAssignments()
-                prefs.edit().putStringSet("folders", folders)
-                    .putStringSet("folder_assignments", ClipboardFolderPolicy.encodeAssignments(assignments)).apply()
-                if (isInputViewShown) setInputView(onCreateInputView())
-            }.show()
-    }
-
-    private fun showClipboardFolderManager() {
-        val prefs = getSharedPreferences("mozera_saved_snippets", MODE_PRIVATE)
-        val folders = ClipboardFolderPolicy.sanitizeFolders(
-            prefs.getStringSet("folders", emptySet()) ?: emptySet()
-        ).toList()
-        AlertDialog.Builder(this).setTitle("مجلدات الحافظة")
-            .setItems(folders.toTypedArray()) { _, which ->
-                val folder = folders[which]
-                if (folder == ClipboardFolderPolicy.DEFAULT_FOLDER) {
-                    showToolbarMessage("مجلد عام أساسي ولا يمكن حذفه.")
-                } else {
-                    AlertDialog.Builder(this).setTitle(folder)
-                        .setMessage("حذف المجلد سينقل نصوصه إلى مجلد عام، دون حذف النصوص نفسها.")
-                        .setNegativeButton("إلغاء", null)
-                        .setPositiveButton("حذف المجلد") { _, _ ->
-                            val remaining = folders.toMutableSet().apply { remove(folder) }
-                            val assignments = getSnippetFolderAssignments().mapValues { (_, value) ->
-                                if (value == folder) ClipboardFolderPolicy.DEFAULT_FOLDER else value
-                            }
-                            val active = prefs.getString("active_folder", "*") ?: "*"
-                            prefs.edit().putStringSet("folders", remaining)
-                                .putStringSet("folder_assignments", ClipboardFolderPolicy.encodeAssignments(assignments))
-                                .putString("active_folder", if (active == folder) "*" else active).apply()
-                            if (isInputViewShown) setInputView(onCreateInputView())
-                        }.show()
-                }
-            }
-            .setNeutralButton("＋ إضافة مجلد") { _, _ -> showAddClipboardFolderDialog() }
-            .setNegativeButton("إغلاق", null).show()
-    }
-
-    private fun showEditSavedSnippetDialog(original: String) {
-        val prefs = getSharedPreferences("mozera_saved_snippets", MODE_PRIVATE)
-        val editor = EditText(this).apply {
-            setText(original)
-            setSelection(text?.length ?: 0)
-            minLines = 2
-            maxLines = 6
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(8), dp(18), dp(4))
-            addView(editor, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ))
-        }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("تعديل النص المحفوظ")
-            .setView(container)
-            .setNegativeButton("إلغاء", null)
-            .setPositiveButton("حفظ", null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val updatedText = editor.text?.toString()?.trim().orEmpty()
-                if (updatedText.isBlank()) {
-                    editor.error = "النص لا يمكن أن يكون فارغًا"
-                    return@setOnClickListener
-                }
-                val currentItems = prefs.getStringSet("items", emptySet()) ?: emptySet()
-                val currentPinned = prefs.getStringSet("pinned", emptySet()) ?: emptySet()
-                val edited = SavedSnippetPolicy.edit(
-                    currentItems, currentPinned, original, updatedText
-                )
-                val assignments = getSnippetFolderAssignments().toMutableMap()
-                val existingTargetFolder = assignments[updatedText]
-                val oldFolder = assignments.remove(original) ?: ClipboardFolderPolicy.DEFAULT_FOLDER
-                assignments[updatedText] = existingTargetFolder ?: oldFolder
-                prefs.edit().putStringSet("items", edited.items)
-                    .putStringSet("pinned", edited.pinned)
-                    .putStringSet("folder_assignments", ClipboardFolderPolicy.encodeAssignments(assignments)).apply()
-                dialog.dismiss()
-                if (isInputViewShown) setInputView(onCreateInputView())
-                showToolbarMessage("تم تحديث النص المحفوظ.")
-            }
-        }
-        dialog.show()
-    }
-
-    private fun showClipboardSearchDialog() {
-        val history = ClipboardHistoryCodec.decode(
-            getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
-                .getString("text_history_v2", "").orEmpty()
-        )
-        val saved = getSharedPreferences("mozera_saved_snippets", MODE_PRIVATE)
-            .getStringSet("items", emptySet()).orEmpty()
-        val savedEntries = saved.map { ClipboardSearchEntry(it, true) }
-        val historyEntries = history.filterNot { it in saved }.map { ClipboardSearchEntry(it, false) }
-        val entries = savedEntries + historyEntries
-
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(8))
-        }
-        val query = EditText(this).apply {
-            hint = "ابحث في النصوص المحفوظة والنسخ الحديثة"
-            setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        }
-        val results = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        content.addView(query, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(52)
-        ))
-        content.addView(ScrollView(this).apply {
-            isFillViewport = false
-            addView(results)
-        }, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(260)
-        ))
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("البحث في الحافظة الذكية")
-            .setView(content)
-            .setNegativeButton("إغلاق", null)
-            .create()
-
-        fun renderResults(term: String) {
-            results.removeAllViews()
-            val matches = ClipboardSearch.filter(entries, term).take(40)
-            if (matches.isEmpty()) {
-                results.addView(TextView(this).apply {
-                    text = if (term.isBlank()) "لا توجد نصوص محفوظة أو نسخ حديثة." else "لا توجد نتائج مطابقة."
-                    setTextColor(getColor(R.color.mozera_text_secondary))
-                    textSize = 13f
-                    gravity = Gravity.CENTER
-                    setPadding(dp(8), dp(18), dp(8), dp(18))
-                })
-                return
-            }
-            matches.forEach { entry ->
-                results.addView(makeClipboardActionButton(
-                    (if (entry.isSaved) "★ " else "↻ ") + entry.text.take(110)
-                ) {
-                    currentInputConnection?.commitText(entry.text, 1)
-                    dialog.dismiss()
-                }, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(44)
-                ).apply { bottomMargin = dp(4) })
-            }
-        }
-
-        renderResults("")
-        query.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                renderResults(s?.toString().orEmpty())
-            }
-            override fun afterTextChanged(s: Editable?) = Unit
-        })
-        dialog.show()
-        dialog.window?.setSoftInputMode(
-            android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
-        )
-        query.requestFocus()
     }
 
     private fun loadClipboardThumbnail(file: File): android.graphics.Bitmap? {
@@ -3589,27 +3655,15 @@ class LiquidGlassImeService : InputMethodService() {
     private fun glassKeyboardSurface(): LayerDrawable =
         GlassMaterial.keyboardSurfaceDrawable(this)
 
-    private fun clipboardPanelDrawable(): LayerDrawable {
-        val radius = dp(16).toFloat()
-        val base = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(
-                brandTint(R.color.mozera_wine, 0xE8),
-                brandTint(R.color.mozera_plum, 0xE8)
-            )
-        ).apply {
-            cornerRadius = radius
-            setStroke(dp(1), Color.argb(0x78, 255, 255, 255))
-        }
-        val sheen = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.argb(0x24, 255, 255, 255), Color.TRANSPARENT)
-        ).apply { cornerRadius = radius }
-        return LayerDrawable(arrayOf(base, sheen))
-    }
-
-    private fun makeClipboardActionButton(text: String, onClick: () -> Unit): TextView =
-        makeActionButton(text, onClick)
+    /**
+     * Panel surfaces share the keyboard's own glass body: on Honor the panel
+     * is CLEAR so the window material reads through — one continuous sheet,
+     * never a card stacked on top of another card (user: "حاجة متركبة فوق
+     * حاجة" rejected; everything must feel molded from one glass slab).
+     */
+    private fun panelSurface(radiusDp: Int, accent: Boolean): android.graphics.drawable.Drawable =
+        if (HonorGlassBridge.isAvailable()) ColorDrawable(Color.TRANSPARENT)
+        else glassPanelDrawable(radiusDp, accent)
 
     private fun glassPanelDrawable(radiusDp: Int, accent: Boolean): LayerDrawable =
         GlassMaterial.surfaceDrawable(this, radiusDp, accent)
@@ -3748,7 +3802,7 @@ class LiquidGlassImeService : InputMethodService() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = glassPanelDrawable(dp(16), true)
+            background = panelSurface(16, true)
         }
         HonorGlassBridge.applyBodyMaterial(panel, 16)
         val header = LinearLayout(this).apply {
