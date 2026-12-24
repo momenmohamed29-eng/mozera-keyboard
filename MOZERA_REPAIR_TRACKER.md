@@ -222,7 +222,8 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Task 2 (thumbnail identity): `ClipboardThumbnailCachePolicy` now accepts an optional content hash to disambiguate metadata collisions; invalidation added on image delete; metadata key retained for app-managed immutable files (no UI-thread hashing).
 - Task 3 (screenshot discovery): extracted `ScreenshotImportPolicy` for lifecycle decisions (shouldRun/shouldImport/nextCursor/budgets); import cursor now advances only on successful import so transient failures retry; added a single delayed retry on keyboard open for MediaStore indexing lag. Documented remaining OS/OEM limits (permission, indexing timing, OEM paths, partial photo access) — no background polling or continuous monitoring added.
 - Tests: updated `ClipboardImageInsertionPolicyTest`, `ClipboardThumbnailCachePolicyTest`, added `ScreenshotImportPolicyTest`. JVM policy tests only; Android integration tests (ContentResolver/MediaStore) require a device/emulator and are not run here.
-- Build/lint/tests: pending this commit.
+- Build/lint/tests: testDebugUnitTest 268 tests / 0 failures; lintDebug 0 errors; compileDebugSources success; assembleDebug success.
+- APK: dist/mozera-keyboard-12bc61f7-debug.apk SHA-256 a920c5cc0c44dfd12762cfa105d617ac7d52487ab1a6215998462ac3c3ea6fac; apksigner v2 OK, 1 signer.
 - NOT VERIFIED ON DEVICE (Honor 400 Pro not available).
 
 ### 2026-12-24 — v35 (branch freebuff/mozera-repairs): clipboard reliability + image insertion guard — JVM tests; device pending
