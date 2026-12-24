@@ -62,6 +62,16 @@ import java.io.FileOutputStream
         prefs: android.content.SharedPreferences
     ): List<ClipboardEntry> {
         clipboardEntriesCache?.let { return it }
+        // Never decode SharedPreferences/Base64 on the IME main thread.
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            clipboardExecutor.execute {
+                runCatching {
+                    val decoded = decodeClipboardEntriesFromPrefs(prefs)
+                    clipboardEntriesCache = decoded
+                }
+            }
+            return emptyList()
+        }
         val decoded = decodeClipboardEntriesFromPrefs(prefs)
         clipboardEntriesCache = decoded
         return decoded
@@ -126,7 +136,7 @@ import java.io.FileOutputStream
         clipboardExecutor.execute {
             val captured = (0 until clip.itemCount.coerceAtMost(8)).mapNotNull { index ->
                 runCatching {
-                    clip.getItemAt(index).coerceToText(captureContext)?.toString()?.trim()
+                    clip.getItemAt(index).coerceToText(captureContext)?.toString()
                 }.getOrNull()?.takeIf { it.isNotBlank() }
             }
             if (captured.isEmpty()) return@execute
@@ -415,7 +425,7 @@ import java.io.FileOutputStream
         var newestRendered = false
         if (currentClip.isNotBlank() && matches(currentClip)) {
             newestRendered = true
-            val currentTime = historyAllEntries.firstOrNull { it.text == currentClip.trim() }?.copiedAtMs ?: 0L
+            val currentTime = historyAllEntries.firstOrNull { it.text == currentClip }?.copiedAtMs ?: 0L
             val body = TextView(this).apply {
                 text = currentClip.take(160)
                 setTextColor(getColor(R.color.mozera_text_primary))

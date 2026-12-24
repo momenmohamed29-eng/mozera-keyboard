@@ -250,7 +250,7 @@ class LiquidGlassImeService : InputMethodService() {
                 }
             }
         }
-        imageExecutor.execute {
+        warmupExecutor.execute {
             runCatching {
                 KeyboardDictionary.preload(this@LiquidGlassImeService)
                 SmartSuggestionEngine.warmUp()
@@ -374,6 +374,10 @@ class LiquidGlassImeService : InputMethodService() {
     /** Clipboard thumbnails decode off the main thread — a panel full of
      *  screenshots used to jank (and fail silently into blank tiles). */
     internal val imageExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
+    /** Dedicated lane for startup warmup/model downloads; never image work. */
+    private val warmupExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "MOZERA-Warmup").apply { isDaemon = true }
+    }
     /** Decoded clipboard thumbnails keyed by stored file name (panel rebuilds stay instant). */
     internal val clipboardThumbnailCache = android.util.LruCache<String, android.graphics.Bitmap>(32)
     /** Live enter/search key — the label is refreshed on every input start so
@@ -1813,50 +1817,6 @@ class LiquidGlassImeService : InputMethodService() {
         return KeyboardDictionary.correctCached(word, isArabic, learnedWords) ?: word
     }
 
-    /**
-     * Applies autocorrection AFTER the boundary commit, on a background
-     * thread (user bug A). The boundary text is inserted immediately; the
-     * replacement is applied only when the editor still ends with exactly
-     * [typed]+[boundary], so fast typing is never clobbered.
-     */
-    private fun requestAsyncCorrection(connection: InputConnection, typed: String, boundary: String) {
-        val isArabic = currentLanguage.isArabic
-        val editor = currentInputEditorInfo
-        val requestId = ++correctionRequestId
-        val appContext = applicationContext
-        correctionExecutor.execute {
-            val corrected = runCatching {
-                val learned = PersonalLexiconStore.wordCandidatesNear(appContext, typed)
-                KeyboardDictionary.correctCached(typed, isArabic, learned)
-            }.getOrNull()
-            if (corrected == null || corrected == typed) return@execute
-            handler.post {
-                if (requestId != correctionRequestId) return@post
-                if (currentInputConnection !== connection || currentInputEditorInfo !== editor) return@post
-                if (!KeyboardPrefs.isAutocorrectEnabled(this@LiquidGlassImeService) ||
-                    isSensitiveEditor() || isAutocorrectExcludedEditor()
-                ) return@post
-                val expected = typed + boundary
-                val current = runCatching {
-                    connection.getTextBeforeCursor(200, 0)?.toString()
-                }.getOrNull().orEmpty()
-                if (!current.endsWith(expected)) return@post
-                // Each edit has a Boolean result: only record/refresh when both
-                // edits were accepted; never run a compensating edit.
-                val deleted = runCatching {
-                    connection.deleteSurroundingText(expected.length, 0)
-                }.getOrDefault(false)
-                if (!deleted) return@post
-                val committed = runCatching {
-                    connection.commitText(corrected + boundary, 1)
-                }.getOrDefault(false)
-                if (committed) {
-                    correctionHistory.record(CorrectionEdit(typed, corrected, boundary))
-                    updateSmartSuggestions()
-                }
-            }
-        }
-    }
 
     /** A rejected correction teaches the keyboard to keep the user's word. */
     private fun learnRejectedCorrection(edit: CorrectionEdit) {
@@ -1936,7 +1896,9 @@ class LiquidGlassImeService : InputMethodService() {
                     if (cached != null) {
                         // Cache hit: apply word + boundary in ONE pass before
                         // returning, so the boundary key never restores the
-                        // original typed word afterwards.
+                        // original typed word afterwards. A failed commit never
+                        // leaves the deleted word missing: the original word is
+                        // restored together with the boundary.
                         if (cached.isNotEmpty() && cached != typed) {
                             correctionRequestId += 1
                             val deleted = runCatching {
@@ -1949,6 +1911,8 @@ class LiquidGlassImeService : InputMethodService() {
                                 if (committed) {
                                     correctionHistory.record(CorrectionEdit(typed, cached, value))
                                     updateSmartSuggestions()
+                                } else {
+                                    runCatching { connection.commitText(typed + value, 1) }
                                 }
                             } else {
                                 runCatching { connection.commitText(value, 1) }
@@ -1958,10 +1922,10 @@ class LiquidGlassImeService : InputMethodService() {
                         connection.commitText(value, 1)
                         return
                     }
-                    // Cache miss: commit the boundary NOW; correction runs off
-                    // the main thread and applies only if state still matches.
+                    // Cache miss: never rewrite text after the user has started
+                    // the next word. Keep the original word and commit the
+                    // boundary now; the prefetch may help a later identical word.
                     connection.commitText(value, 1)
-                    requestAsyncCorrection(connection, typed, value)
                     return
                 }
             }
@@ -2860,6 +2824,7 @@ class LiquidGlassImeService : InputMethodService() {
         suggestionExecutor.shutdownNow()
         clipboardExecutor.shutdownNow()
         imageExecutor.shutdownNow()
+        warmupExecutor.shutdownNow()
         stopInlineVoice(cancel = true)
         suggestionViews.clear()
         if (clipboardListenerRegistered) {

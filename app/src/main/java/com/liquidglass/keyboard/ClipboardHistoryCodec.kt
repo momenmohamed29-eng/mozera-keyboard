@@ -27,8 +27,7 @@ object ClipboardHistoryCodec {
     fun mergeLatest(captured: List<String>, previous: List<String>, limit: Int = MAX_ENTRIES): List<String> {
         if (limit <= 0) return emptyList()
         return (captured.asSequence() + previous.asSequence())
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+            .filter { it.isNotBlank() }
             .distinct()
             .take(limit)
             .toList()
@@ -54,9 +53,10 @@ object ClipboardHistoryCodec {
     ): List<ClipboardEntry> {
         if (limit <= 0) return emptyList()
         val previousByText = previous.associateBy { it.text }
+        // Keep the user's text exactly as copied, including leading/trailing
+        // spaces and newlines. Only drop truly empty captures.
         val cleanCaptured = captured.asSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+            .filter { it.isNotBlank() }
             .distinct()
             .toList()
         val capturedEntries = cleanCaptured.map { text ->
@@ -72,11 +72,14 @@ object ClipboardHistoryCodec {
         val merged = (capturedEntries.asSequence() + previous.asSequence().filter { it.text !in capturedSet })
             .take(limit)
             .toList()
-        // Bound memory by total characters: keep the newest entries that fit.
+        // Bound memory by total characters. A single entry that is larger than
+        // the cap is skipped instead of breaking the loop, so it cannot push
+        // out or corrupt the smaller history entries that follow it.
         val bounded = ArrayList<ClipboardEntry>(merged.size)
         var chars = 0
         for (entry in merged) {
-            if (bounded.isNotEmpty() && chars + entry.text.length > maxTotalChars) break
+            if (entry.text.length > maxTotalChars) continue
+            if (chars + entry.text.length > maxTotalChars) continue
             bounded.add(entry)
             chars += entry.text.length
         }

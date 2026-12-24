@@ -40,6 +40,9 @@ class LiveTranslationController(
         cancelTimeout()
         val runnable = Runnable {
             if (closed || id != requestId) return@Runnable
+            // Invalidate this request so ML Kit callbacks that arrive later
+            // cannot change the UI after the timeout.
+            requestId++
             timeout = null
             loadingKeys.clear()
             latestWhileLoading.clear()

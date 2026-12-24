@@ -69,8 +69,8 @@ class ClipboardHistoryV3Test {
             nowMs = 1234L,
             isNewCopy = true
         )
-        assertEquals(prompt.trim(), merged.single().text)
-        assertEquals(prompt.trim(), ClipboardHistoryCodec.decodeEntries(ClipboardHistoryCodec.encodeEntries(merged)).single().text)
+        assertEquals(prompt, merged.single().text)
+        assertEquals(prompt, ClipboardHistoryCodec.decodeEntries(ClipboardHistoryCodec.encodeEntries(merged)).single().text)
     }
 
     @Test
@@ -103,6 +103,32 @@ class ClipboardHistoryV3Test {
         assertTrue(strip.first().isClipboard())
         assertTrue(strip.first().text.length <= ClipboardSuggestionPolicy.PREVIEW_MAX_CHARS)
         assertEquals(prompt, strip.first().clipboardPayload)
+    }
+
+    @Test
+    fun preservesLeadingAndTrailingWhitespace() {
+        val text = "  leading and trailing spaces  \n"
+        val merged = ClipboardHistoryCodec.mergeLatestEntries(
+            captured = listOf(text),
+            previous = emptyList(),
+            nowMs = 1L,
+            isNewCopy = true
+        )
+        assertEquals(text, merged.single().text)
+        assertEquals(text, ClipboardHistoryCodec.decodeEntries(ClipboardHistoryCodec.encodeEntries(merged)).single().text)
+    }
+
+    @Test
+    fun oversizedEntryDoesNotCorruptRemainingHistory() {
+        val huge = "x".repeat(700_000)
+        val merged = ClipboardHistoryCodec.mergeLatestEntries(
+            captured = listOf(huge, "small"),
+            previous = emptyList(),
+            nowMs = 1L,
+            isNewCopy = true,
+            maxTotalChars = 600_000
+        )
+        assertEquals(listOf("small"), merged.map { it.text })
     }
 
     @Test
