@@ -99,41 +99,41 @@ import java.io.FileOutputStream
         if (!KeyboardPrefs.isSmartClipboardEnabled(this) ||
             (!isInputViewShown && !fromOpenSnapshot) || isSensitiveEditor()
         ) return
-        // Only the cheap ClipData handle is read here; text conversion,
-        // Base64/history work and image reading all run off the main thread.
-        val clip = runCatching { clipboardManager.primaryClip }.getOrNull() ?: return
-        val mimeTypes = (0 until (clip.description?.mimeTypeCount ?: 0))
-            .mapNotNull { index -> runCatching { clip.description?.getMimeType(index) }.getOrNull() }
-        val hasImageMime = mimeTypes.any { it.startsWith("image/") }
-        val imageUri = runCatching { clip.getItemAt(0)?.uri }.getOrNull()
+        // All clipboard reading and data processing run on a background lane;
+        // the IME main thread only schedules this work and increments the id.
         val requestId = ++clipboardCaptureRequestId
-        if (hasImageMime && imageUri != null) {
-            // Already stored (same URI and not forced): stay silent instead of
-            // showing a false "could not save" toast on every keyboard open.
-            if (!forceImageImport) {
-                val uriKey = imageUri.toString()
-                val previousUri = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
-                    .getString("last_clipboard_image_uri", null)
-                if (!ClipboardImageCapturePolicy.shouldCapture(uriKey, previousUri, false)) return
-            }
-            imageExecutor.execute {
-                val saved = runCatching {
-                    saveClipboardImage(imageUri, showFeedback, forceImageImport)
-                }.getOrDefault(false)
-                handler.post {
-                    if (requestId != clipboardCaptureRequestId) return@post
-                    if (!saved) {
-                        showToolbarMessage("تعذر حفظ الصورة — امنح الكيبورد إذن الصور من الإعدادات.")
-                    } else if (isClipboardPanelVisible && isInputViewShown) {
-                        setInputView(onCreateInputView())
+        clipboardExecutor.execute {
+            val clip = runCatching { clipboardManager.primaryClip }.getOrNull() ?: return@execute
+            val mimeTypes = (0 until (clip.description?.mimeTypeCount ?: 0))
+                .mapNotNull { index -> runCatching { clip.description?.getMimeType(index) }.getOrNull() }
+            val hasImageMime = mimeTypes.any { it.startsWith("image/") }
+            val imageUri = runCatching { clip.getItemAt(0)?.uri }.getOrNull()
+            if (hasImageMime && imageUri != null) {
+                // Already stored (same URI and not forced): stay silent instead of
+                // showing a false "could not save" toast on every keyboard open.
+                if (!forceImageImport) {
+                    val uriKey = imageUri.toString()
+                    val previousUri = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
+                        .getString("last_clipboard_image_uri", null)
+                    if (!ClipboardImageCapturePolicy.shouldCapture(uriKey, previousUri, false)) return@execute
+                }
+                imageExecutor.execute {
+                    val saved = runCatching {
+                        saveClipboardImage(imageUri, showFeedback, forceImageImport)
+                    }.getOrDefault(false)
+                    handler.post {
+                        if (requestId != clipboardCaptureRequestId) return@post
+                        if (!saved) {
+                            showToolbarMessage("تعذر حفظ الصورة — امنح الكيبورد إذن الصور من الإعدادات.")
+                        } else if (isClipboardPanelVisible && isInputViewShown) {
+                            setInputView(onCreateInputView())
+                        }
                     }
                 }
+                return@execute
             }
-            return
-        }
 
-        val captureContext = this
-        clipboardExecutor.execute {
+            val captureContext = this
             val captured = (0 until clip.itemCount.coerceAtMost(8)).mapNotNull { index ->
                 runCatching {
                     clip.getItemAt(index).coerceToText(captureContext)?.toString()
