@@ -23,6 +23,8 @@ class ClipboardImageMimePolicyTest {
     @Test
     fun unknownMime() {
         assertFalse(ClipboardImageMimePolicy.isCompatible("image/*", arrayOf("image/png")))
+        assertFalse(ClipboardImageMimePolicy.isCompatible(null, arrayOf("image/png")))
+        assertFalse(ClipboardImageMimePolicy.isCompatible("", arrayOf("image/png")))
     }
 
     @Test
@@ -32,7 +34,17 @@ class ClipboardImageMimePolicyTest {
     }
 
     @Test
+    fun malformedEditorDeclarationsAreIgnored() {
+        assertFalse(ClipboardImageMimePolicy.isCompatible("image/png", arrayOf("*/*")))
+        assertFalse(ClipboardImageMimePolicy.isCompatible("image/png", arrayOf("image")))
+        assertFalse(ClipboardImageMimePolicy.isCompatible("image/png", arrayOf("image/")))
+        assertFalse(ClipboardImageMimePolicy.isCompatible("image/png", arrayOf("")))
+        assertFalse(ClipboardImageMimePolicy.isCompatible("image/png", arrayOf("image/png; charset=utf-8")))
+    }
+
+    @Test
     fun compatibleWildcardPrefix() {
         assertTrue(ClipboardImageMimePolicy.isCompatible("image/png", arrayOf("image/*")))
+        assertTrue(ClipboardImageMimePolicy.isCompatible("IMAGE/PNG", arrayOf("image/png")))
     }
 }

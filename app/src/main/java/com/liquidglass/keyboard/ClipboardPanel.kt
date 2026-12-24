@@ -660,15 +660,7 @@ import java.io.FileOutputStream
                         insertClipboardImage(name)
                     }), LinearLayout.LayoutParams(0, dp(30), 1f))
                     tileActions.addView(iconBtn(R.drawable.ic_clip_delete, "حذف الصورة", onClick =  {
-                        val remaining = (historyPrefs.getStringSet("images", emptySet()) ?: emptySet())
-                            .toMutableSet().apply { remove(name) }
-                        val remainingPinned = (historyPrefs.getStringSet("pinned_images", emptySet()) ?: emptySet())
-                            .toMutableSet().apply { remove(name) }
-                        historyPrefs.edit().putStringSet("images", remaining)
-                            .putStringSet("pinned_images", remainingPinned).apply()
-                        clipboardThumbnailCache.remove(ClipboardThumbnailCachePolicy.key(file.name, file.length(), file.lastModified()))
-                        file.delete()
-                        setInputView(onCreateInputView())
+                        deleteClipboardImage(name)
                     }), LinearLayout.LayoutParams(0, dp(30), 1f))
                     val tile = LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
@@ -1006,44 +998,31 @@ import java.io.FileOutputStream
                 @Suppress("DEPRECATION")
                 android.provider.MediaStore.MediaColumns.DATA
             }
-            val projection = arrayOf(
-                android.provider.MediaStore.Images.Media._ID,
-                android.provider.MediaStore.Images.Media.DATE_ADDED,
-                pathColumn
-            )
+            val dateAddedColumn = android.provider.MediaStore.Images.Media.DATE_ADDED
+            val idColumn = android.provider.MediaStore.Images.Media._ID
+            val projection = arrayOf(idColumn, dateAddedColumn, pathColumn)
             val selection = "$pathColumn LIKE ? OR $pathColumn LIKE ?"
-            val args = arrayOf("%Screenshot%", "%screenshot%")
-            val sort = "${android.provider.MediaStore.Images.Media.DATE_ADDED} DESC, ${android.provider.MediaStore.Images.Media._ID} DESC"
+            val baseArgs = arrayOf("%Screenshot%", "%screenshot%")
 
             var cursorMsVar = clipPrefs.getLong("last_screenshot_import", 0L)
             var cursorIdVar = clipPrefs.getLong("last_screenshot_import_id", 0L)
-            val failedRaw = clipPrefs.getStringSet("screenshot_failed_imports", emptySet()) ?: emptySet()
-            val failedSet = failedRaw.toMutableSet()
+            val rawFailed = clipPrefs.getStringSet("screenshot_failed_imports", emptySet()) ?: emptySet()
+            val sanitized = ScreenshotImportPolicy.sanitizeFailedEntries(rawFailed)
+            val failedSet = sanitized.toMutableSet()
             var importedCount = 0
 
-            fun persist() {
-                clipPrefs.edit()
-                    .putLong("last_screenshot_import", cursorMsVar)
-                    .putLong("last_screenshot_import_id", cursorIdVar)
-                    .putStringSet("screenshot_failed_imports", failedSet)
-                    .apply()
-            }
+            fun persist(): Boolean = clipPrefs.edit()
+                .putLong("last_screenshot_import", cursorMsVar)
+                .putLong("last_screenshot_import_id", cursorIdVar)
+                .putStringSet("screenshot_failed_imports", failedSet.toSet())
+                .commit()
 
-            fun addFailed(ms: Long, id: Long, attempts: Int) {
-                val entry = ScreenshotImportPolicy.failedEntry(ms, id, attempts)
-                // remove any older entry for same item
-                failedSet.removeAll { ScreenshotImportPolicy.parseFailedEntry(it)?.let { t -> t.first == ms && t.second == id } == true }
-                // Bounded storage: if at capacity, preserve existing pending records
-                // and do not silently evict; skip adding this new failure.
-                if (failedSet.size >= ScreenshotImportPolicy.MAX_FAILED_SET_SIZE && entry !in failedSet) {
-                    return
-                }
-                failedSet.add(entry)
-            }
+            // Persist sanitized state (drops malformed/duplicate entries) if it changed.
+            if (sanitized != rawFailed) persist()
 
-            // Phase 1: retry previously failed items independently of cursor.
-            val retryList = failedSet.mapNotNull { ScreenshotImportPolicy.parseFailedEntry(it) }
-                .sortedWith(compareBy({ it.first }, { it.second })) // deterministic by (ms, id)
+            // Phase 1: retry pending failures independently of the cursor,
+            // oldest (dateAdded, id) first so newer items cannot starve them.
+            val retryList = ScreenshotImportPolicy.pendingOrder(failedSet)
             var retried = 0
             for ((ms, id, attempts) in retryList) {
                 if (!ScreenshotImportPolicy.withinRetryBudget(retried) ||
@@ -1053,30 +1032,46 @@ import java.io.FileOutputStream
                     saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
                 }.getOrDefault(false)
                 retried++
-                importedCount++
                 if (saved) {
-                    failedSet.remove(ScreenshotImportPolicy.failedEntry(ms, id, attempts))
-                    if (ScreenshotImportPolicy.compareCursor(ms, id, cursorMsVar, cursorIdVar) > 0) {
+                    importedCount++
+                    val updated = ScreenshotImportPolicy.removeFailure(failedSet, ms, id)
+                    failedSet.clear()
+                    failedSet.addAll(updated)
+                    if (ScreenshotImportPolicy.shouldAdvanceCursor(imported = true, failureRecorded = false) &&
+                        ScreenshotImportPolicy.compareCursor(ms, id, cursorMsVar, cursorIdVar) > 0) {
                         cursorMsVar = ms
                         cursorIdVar = id
                     }
                 } else {
-                    addFailed(ms, id, attempts + 1)
-                    importedCount-- // a failed retry does not count as imported
+                    // Existing pending item: updated in place, never evicted.
+                    ScreenshotImportPolicy.recordFailure(failedSet, ms, id, attempts + 1)?.let { updated ->
+                        failedSet.clear()
+                        failedSet.addAll(updated)
+                    }
                 }
-                persist()
+                if (!persist()) break
             }
 
-            // Phase 2: scan new items newer than the cursor snapshot taken before this scan,
-            // so a newer success during the scan cannot hide older eligible items.
+            // Phase 2: discover items newer than the snapshot cursor in
+            // ascending (dateAdded, id) order. Every item is either imported or
+            // durably queued before the cursor advances past it; a full queue
+            // pauses discovery without consuming this item.
             val scanStartMs = cursorMsVar
             val scanStartId = cursorIdVar
+            var scanSelection = "($selection)"
+            val scanArgs = baseArgs.toMutableList()
+            if (scanStartMs > 0L || scanStartId > 0L) {
+                val cursorSeconds = scanStartMs / 1000L
+                scanSelection += " AND ($dateAddedColumn > ? OR ($dateAddedColumn = ? AND $idColumn > ?))"
+                scanArgs += cursorSeconds.toString()
+                scanArgs += cursorSeconds.toString()
+                scanArgs += scanStartId.toString()
+            }
+            val scanSort = "$dateAddedColumn ASC, $idColumn ASC"
             var scanned = 0
-            contentResolver.query(uri, projection, selection, args, sort)?.use { cursor ->
-                val dateIndex = cursor.getColumnIndexOrThrow(
-                    android.provider.MediaStore.Images.Media.DATE_ADDED
-                )
-                val idIndex = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Images.Media._ID)
+            contentResolver.query(uri, projection, scanSelection, scanArgs.toTypedArray(), scanSort)?.use { cursor ->
+                val dateIndex = cursor.getColumnIndexOrThrow(dateAddedColumn)
+                val idIndex = cursor.getColumnIndexOrThrow(idColumn)
                 while (cursor.moveToNext() &&
                     ScreenshotImportPolicy.withinScanBudget(scanned) &&
                     ScreenshotImportPolicy.withinImportBudget(importedCount)
@@ -1084,24 +1079,38 @@ import java.io.FileOutputStream
                     scanned++
                     val dateAdded = cursor.getLong(dateIndex) * 1000L
                     val id = cursor.getLong(idIndex)
-                    // skip items already handled in retry phase
-                    val alreadyFailed = failedSet.any { ScreenshotImportPolicy.parseFailedEntry(it)?.let { t -> t.first == dateAdded && t.second == id } == true }
-                    if (alreadyFailed) continue
-                    if (!ScreenshotImportPolicy.shouldProcessNewer(dateAdded, id, scanStartMs, scanStartId)) break
-                    val imageUri = android.content.ContentUris.withAppendedId(uri, id)
-                    val saved = runCatching {
-                        saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
-                    }.getOrDefault(false)
-                    if (saved) {
-                        importedCount++
-                        if (ScreenshotImportPolicy.compareCursor(dateAdded, id, cursorMsVar, cursorIdVar) > 0) {
-                            cursorMsVar = dateAdded
-                            cursorIdVar = id
+                    if (!ScreenshotImportPolicy.shouldProcessNewer(dateAdded, id, scanStartMs, scanStartId)) continue
+                    val alreadyQueued = ScreenshotImportPolicy.hasFailure(failedSet, dateAdded, id)
+                    if (!alreadyQueued) {
+                        val imageUri = android.content.ContentUris.withAppendedId(uri, id)
+                        val saved = runCatching {
+                            saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
+                        }.getOrDefault(false)
+                        if (saved) {
+                            importedCount++
+                            if (ScreenshotImportPolicy.shouldAdvanceCursor(imported = true, failureRecorded = false) &&
+                                ScreenshotImportPolicy.compareCursor(dateAdded, id, cursorMsVar, cursorIdVar) > 0) {
+                                cursorMsVar = dateAdded
+                                cursorIdVar = id
+                            }
+                            if (!persist()) break
+                            continue
                         }
-                    } else {
-                        addFailed(dateAdded, id, 1)
+                        val updated = ScreenshotImportPolicy.recordFailure(failedSet, dateAdded, id, 1)
+                        if (updated == null) {
+                            // Queue full: pause discovery. Cursor stays before this
+                            // item so it is processed after capacity is freed.
+                            break
+                        }
+                        failedSet.clear()
+                        failedSet.addAll(updated)
                     }
-                    persist()
+                    if (ScreenshotImportPolicy.shouldAdvanceCursor(imported = false, failureRecorded = true) &&
+                        ScreenshotImportPolicy.compareCursor(dateAdded, id, cursorMsVar, cursorIdVar) > 0) {
+                        cursorMsVar = dateAdded
+                        cursorIdVar = id
+                    }
+                    if (!persist()) break
                 }
             }
         } catch (t: Throwable) { /* gallery unreadable: keep keyboard alive */ }
@@ -1177,18 +1186,15 @@ import java.io.FileOutputStream
             showToolbarMessage("ملف الصورة لم يعد موجودًا. أعد إضافته إلى الحافظة.")
             return false
         }
-        val extMime = android.webkit.MimeTypeMap.getSingleton()
-            .getMimeTypeFromExtension(file.extension.lowercase())
-        val mime = if (extMime != null && extMime.startsWith("image/")) extMime else when (file.extension.lowercase()) {
-            "png" -> "image/png"
-            "webp" -> "image/webp"
-            "gif" -> "image/gif"
-            "jpg", "jpeg" -> "image/jpeg"
-            else -> "image/*"
+        // Actual format comes from validated file content; the extension is
+        // never trusted and image/* is never sent as a detected type.
+        val mime = ClipboardImageFormatPolicy.detect(readClipboardImageHeader(file))
+        if (mime == null || !ClipboardImagePolicy.isSupportedImageMime(mime)) {
+            showToolbarMessage("صيغة الصورة غير مدعومة.")
+            return false
         }
         val editorMimes = currentInputEditorInfo?.contentMimeTypes
-        val mimeCompatible = ClipboardImageMimePolicy.isCompatible(mime, editorMimes)
-        if (!mimeCompatible) {
+        if (!ClipboardImageMimePolicy.isCompatible(mime, editorMimes)) {
             showToolbarMessage("التطبيق المفتوح لا يدعم استقبال الصور من لوحة المفاتيح.")
             return false
         }
@@ -1218,84 +1224,164 @@ import java.io.FileOutputStream
         }
     }
 
+    internal fun LiquidGlassImeService.persistReconciledImageState(
+        prefs: android.content.SharedPreferences,
+        reconciled: ClipboardImageHashPolicy.ReconciledState
+    ): Boolean = prefs.edit()
+        .putStringSet("images", reconciled.images)
+        .putStringSet("image_hash_bindings", ClipboardImageHashPolicy.encodeBindings(reconciled.bindings))
+        .putStringSet("image_hashes", reconciled.hashes)
+        .commit()
+
+    internal fun LiquidGlassImeService.deleteClipboardImage(name: String) {
+        val prefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
+        imageExecutor.execute {
+            synchronized(clipboardImageStorageLock) {
+                val directory = File(filesDir, "clipboard-images")
+                val file = File(directory, name)
+                val thumbKey = ClipboardThumbnailCachePolicy.key(name, file.length(), file.lastModified())
+                val storedImages = prefs.getStringSet("images", emptySet()) ?: emptySet()
+                val reconciled = reconcileClipboardImages(
+                    directory,
+                    storedImages,
+                    prefs.getStringSet("image_hash_bindings", emptySet()),
+                    excludeNames = setOf(name)
+                )
+                val remaining = ClipboardImageHashPolicy.remove(reconciled.asState(), setOf(name))
+                val remainingPinned = (prefs.getStringSet("pinned_images", emptySet()) ?: emptySet()) - name
+                // State commit first, then file delete: an interrupted delete
+                // leaves only an orphan file that the next reconcile removes.
+                val committed = prefs.edit()
+                    .putStringSet("images", remaining.images)
+                    .putStringSet("image_hash_bindings", ClipboardImageHashPolicy.encodeBindings(remaining.bindings))
+                    .putStringSet("image_hashes", remaining.hashes)
+                    .putStringSet("pinned_images", remainingPinned)
+                    .commit()
+                if (committed) {
+                    file.delete()
+                    reconciled.orphanFiles.forEach { File(directory, it).delete() }
+                }
+                clipboardThumbnailCache.remove(thumbKey)
+            }
+            handler.post {
+                if (isClipboardPanelVisible && isInputViewShown) setInputView(onCreateInputView())
+            }
+        }
+    }
+
     internal fun LiquidGlassImeService.saveClipboardImage(source: Uri, showFeedback: Boolean = true, forceImport: Boolean = false): Boolean {
         var destination: File? = null
+        var temp: File? = null
         return try {
-            val mimeType = contentResolver.getType(source) ?: "image/jpeg"
-            if (!ClipboardImagePolicy.isSupportedImageMime(mimeType)) {
-                throw IllegalArgumentException("الملف المحدد ليس صورة")
-            }
-            val extension = ClipboardImagePolicy.extensionForMime(mimeType)
-            val directory = File(filesDir, "clipboard-images").apply { mkdirs() }
-            val prefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
-            val previousUri = prefs.getString("last_clipboard_image_uri", null)
-            if (!ClipboardImageCapturePolicy.shouldCapture(source.toString(), previousUri, forceImport)) {
-                return false
-            }
-            val file = File(directory, "mozera_${System.currentTimeMillis()}$extension")
-            destination = file
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            var totalBytes = 0L
-            contentResolver.openInputStream(source)?.use { input ->
-                FileOutputStream(file).use { output ->
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        totalBytes += count
-                        if (!ClipboardImagePolicy.isWithinSizeLimit(totalBytes)) {
-                            throw IllegalStateException("حجم الصورة أكبر من الحد المسموح (20 ميجابايت)")
+            synchronized(clipboardImageStorageLock) {
+                val directory = File(filesDir, "clipboard-images").apply { mkdirs() }
+                val prefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
+                val previousUri = prefs.getString("last_clipboard_image_uri", null)
+                if (!ClipboardImageCapturePolicy.shouldCapture(source.toString(), previousUri, forceImport)) {
+                    return false
+                }
+                val stamp = System.currentTimeMillis()
+                val tmp = File(directory, "mozera_${stamp}_${System.nanoTime() % 100000}.tmp")
+                temp = tmp
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                var totalBytes = 0L
+                contentResolver.openInputStream(source)?.use { input ->
+                    FileOutputStream(tmp).use { output ->
+                        val buffer = ByteArray(8192)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            totalBytes += count
+                            if (!ClipboardImagePolicy.isWithinSizeLimit(totalBytes)) {
+                                throw IllegalStateException("حجم الصورة أكبر من الحد المسموح (20 ميجابايت)")
+                            }
+                            digest.update(buffer, 0, count)
+                            output.write(buffer, 0, count)
                         }
-                        digest.update(buffer, 0, count)
-                        output.write(buffer, 0, count)
+                    }
+                } ?: throw IllegalStateException("تعذر قراءة الصورة المنسوخة")
+                if (tmp.length() == 0L) throw IllegalStateException("ملف الصورة فارغ")
+                // Actual format comes from content bytes, never from resolver
+                // metadata or a filename extension.
+                val detectedMime = ClipboardImageFormatPolicy.detect(readClipboardImageHeader(tmp))
+                if (detectedMime == null || !ClipboardImagePolicy.isSupportedImageMime(detectedMime)) {
+                    throw IllegalArgumentException("صيغة الصورة غير مدعومة")
+                }
+                val hash = digest.digest().joinToString("") { "%02x".format(it) }
+                val dedupeKey = ClipboardImagePolicy.dedupeKey(tmp.length(), hash)
+                // Probe the saved pixels: a blank/unreadable source must never
+                // enter the grid (this produced the solid white tiles).
+                val probe = decodeSampledBitmap(tmp.absolutePath, 96, 96)
+                if (probe == null) {
+                    throw IllegalStateException("تعذر قراءة الصورة المنسوخة")
+                }
+                val storedImages = prefs.getStringSet("images", emptySet()) ?: emptySet()
+                val reconciled = reconcileClipboardImages(
+                    directory,
+                    storedImages,
+                    prefs.getStringSet("image_hash_bindings", emptySet()),
+                    excludeNames = setOf(tmp.name)
+                )
+                // Content-hash deduplication always applies, including forced
+                // screenshot imports, so a retry cannot create a duplicate.
+                // forceImport only bypasses the previous-URI capture gate.
+                if (ClipboardImageHashPolicy.isDuplicate(dedupeKey, reconciled)) {
+                    tmp.delete()
+                    temp = null
+                    if (!persistReconciledImageState(prefs, reconciled)) return false
+                    reconciled.orphanFiles.forEach { File(directory, it).delete() }
+                    return true
+                }
+                val extension = ClipboardImagePolicy.extensionForMime(detectedMime)
+                var finalFile = File(directory, "mozera_${stamp}_${System.nanoTime() % 100000}$extension")
+                var suffix = 1
+                while (finalFile.exists()) {
+                    finalFile = File(directory, "mozera_${stamp}_${System.nanoTime() % 100000}_${suffix++}$extension")
+                }
+                if (!tmp.renameTo(finalFile)) {
+                    throw IllegalStateException("تعذر حفظ الصورة")
+                }
+                temp = null
+                destination = finalFile
+                val added = ClipboardImageHashPolicy.add(
+                    reconciled.images, reconciled.bindings, finalFile.name, dedupeKey
+                )
+                val pinned = prefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
+                val evicted = ClipboardImageHashPolicy.evictionTargets(
+                    added.images, pinned, protectedNames = setOf(finalFile.name)
+                )
+                val afterEviction = ClipboardImageHashPolicy.remove(added, evicted)
+                // Commit state first, then delete files: a crash between the two
+                // leaves only orphans, which reconcile removes on the next run.
+                val committed = prefs.edit()
+                    .putStringSet("images", afterEviction.images)
+                    .putStringSet("image_hash_bindings", ClipboardImageHashPolicy.encodeBindings(afterEviction.bindings))
+                    .putStringSet("image_hashes", afterEviction.hashes)
+                    .putString("last_clipboard_image_uri", source.toString())
+                    .commit()
+                if (!committed) {
+                    finalFile.delete()
+                    destination = null
+                    return false
+                }
+                destination = null
+                evicted.forEach { File(directory, it).delete() }
+                reconciled.orphanFiles.forEach { if (it != finalFile.name) File(directory, it).delete() }
+                clipboardThumbnailCache.remove(ClipboardThumbnailCachePolicy.key(finalFile.name, finalFile.length(), finalFile.lastModified()))
+                handler.post {
+                    clipboardChipActive = true
+                    clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
+                    clipboardChipImageName = finalFile.name
+                    updateSmartSuggestions()
+                    if (isClipboardPanelVisible && isInputViewShown) {
+                        setInputView(onCreateInputView())
                     }
                 }
-            } ?: throw IllegalStateException("تعذر قراءة الصورة المنسوخة")
-            if (file.length() == 0L) throw IllegalStateException("ملف الصورة فارغ")
-            // Content digest: the same picture imported twice is stored once.
-            val hash = digest.digest().joinToString("") { "%02x".format(it) }
-            val dedupeKey = ClipboardImagePolicy.dedupeKey(file.length(), hash)
-            val hashes = (prefs.getStringSet("image_hashes", emptySet()) ?: emptySet()).toMutableSet()
-            // Content-hash deduplication always applies, including forced screenshot
-            // imports, so a retry cannot create a duplicate clipboard entry.
-            // forceImport only bypasses the previous-URI capture gate.
-            if (dedupeKey in hashes) {
-                file.delete()
-                destination = null
-                return true
+                if (showFeedback) showToolbarMessage("تم استيراد الصورة إلى الحافظة الذكية")
+                true
             }
-            // Probe the saved pixels: a blank/unreadable source must never
-            // enter the grid (this produced the solid white tiles).
-            val probe = decodeSampledBitmap(file.absolutePath, 96, 96)
-            if (probe == null) {
-                file.delete()
-                throw IllegalStateException("تعذر قراءة الصورة المنسوخة")
-            }
-            val images = (prefs.getStringSet("images", emptySet()) ?: emptySet()).toMutableSet()
-            images.add(file.name)
-            hashes.add(dedupeKey)
-            val pinned = prefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
-            val excess = ClipboardImagePolicy.evictionCount(images.size, pinned.size)
-            val removable = images.filterNot { it in pinned }.sorted().take(excess)
-            removable.forEach { File(directory, it).delete(); images.remove(it) }
-            prefs.edit()
-                .putStringSet("images", images)
-                .putStringSet("image_hashes", hashes)
-                .putString("last_clipboard_image_uri", source.toString())
-                .apply()
-            clipboardThumbnailCache.remove(ClipboardThumbnailCachePolicy.key(file.name, file.length(), file.lastModified()))
-            handler.post {
-                clipboardChipActive = true
-                clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
-                clipboardChipImageName = file.name
-                updateSmartSuggestions()
-                if (isClipboardPanelVisible && isInputViewShown) {
-                    setInputView(onCreateInputView())
-                }
-            }
-            if (showFeedback) showToolbarMessage("تم استيراد الصورة إلى الحافظة الذكية")
-            true
         } catch (error: Exception) {
+            temp?.delete()
             destination?.delete()
             if (showFeedback) {
                 showToolbarMessage("تعذر استيراد الصورة: " + (error.localizedMessage ?: "تحقق من صلاحية الوصول"))

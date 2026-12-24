@@ -986,65 +986,98 @@ class MainActivity : AppCompatActivity() {
      */
     private fun importClipboardImageFromUri(uri: Uri): String? {
         return try {
-            val mimeType = contentResolver.getType(uri) ?: "image/jpeg"
-            if (!ClipboardImagePolicy.isSupportedImageMime(mimeType)) {
-                return "الملف المحدد ليس صورة"
-            }
-            val extension = ClipboardImagePolicy.extensionForMime(mimeType)
-            val imageDirectory = File(filesDir, "clipboard-images").apply { mkdirs() }
-            val imageFile = File(imageDirectory, "mozera_${System.currentTimeMillis()}_${System.nanoTime() % 1000}$extension")
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            var totalBytes = 0L
-            try {
-                contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(imageFile).use { output ->
-                        val buffer = ByteArray(8192)
-                        while (true) {
-                            val count = input.read(buffer)
-                            if (count < 0) break
-                            totalBytes += count
-                            if (!ClipboardImagePolicy.isWithinSizeLimit(totalBytes)) {
-                                throw IllegalStateException("حجم الصورة أكبر من 20 ميجابايت")
+            synchronized(clipboardImageStorageLock) {
+                val imageDirectory = File(filesDir, "clipboard-images").apply { mkdirs() }
+                val prefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
+                val stamp = System.currentTimeMillis()
+                val tempFile = File(imageDirectory, "mozera_${stamp}_${System.nanoTime() % 100000}.tmp")
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                var totalBytes = 0L
+                try {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(tempFile).use { output ->
+                            val buffer = ByteArray(8192)
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                totalBytes += count
+                                if (!ClipboardImagePolicy.isWithinSizeLimit(totalBytes)) {
+                                    throw IllegalStateException("حجم الصورة أكبر من 20 ميجابايت")
+                                }
+                                digest.update(buffer, 0, count)
+                                output.write(buffer, 0, count)
                             }
-                            digest.update(buffer, 0, count)
-                            output.write(buffer, 0, count)
                         }
-                    }
-                } ?: throw IllegalStateException("تعذر فتح الصورة المختارة")
-                if (imageFile.length() == 0L) throw IllegalStateException("ملف الصورة فارغ")
-            } catch (error: Exception) {
-                imageFile.delete()
-                return error.localizedMessage ?: "تعذر قراءة الصورة"
+                    } ?: throw IllegalStateException("تعذر فتح الصورة المختارة")
+                    if (tempFile.length() == 0L) throw IllegalStateException("ملف الصورة فارغ")
+                } catch (error: Exception) {
+                    tempFile.delete()
+                    return error.localizedMessage ?: "تعذر قراءة الصورة"
+                }
+                // Actual format comes from content bytes, never from resolver
+                // metadata or a filename extension.
+                val detectedMime = ClipboardImageFormatPolicy.detect(readClipboardImageHeader(tempFile))
+                if (detectedMime == null || !ClipboardImagePolicy.isSupportedImageMime(detectedMime)) {
+                    tempFile.delete()
+                    return "صيغة الصورة غير مدعومة"
+                }
+                // Real pixel decode probe: corrupt or unsupported files never enter the grid.
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeFile(tempFile.absolutePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    tempFile.delete()
+                    return "تعذر فك ترميز الصورة"
+                }
+                val hash = digest.digest().joinToString("") { "%02x".format(it) }
+                val dedupeKey = ClipboardImagePolicy.dedupeKey(tempFile.length(), hash)
+                val storedImages = prefs.getStringSet("images", emptySet()) ?: emptySet()
+                val reconciled = reconcileClipboardImages(
+                    imageDirectory,
+                    storedImages,
+                    prefs.getStringSet("image_hash_bindings", emptySet()),
+                    excludeNames = setOf(tempFile.name)
+                )
+                if (ClipboardImageHashPolicy.isDuplicate(dedupeKey, reconciled)) {
+                    tempFile.delete()
+                    prefs.edit()
+                        .putStringSet("images", reconciled.images)
+                        .putStringSet("image_hash_bindings", ClipboardImageHashPolicy.encodeBindings(reconciled.bindings))
+                        .putStringSet("image_hashes", reconciled.hashes)
+                        .apply()
+                    reconciled.orphanFiles.forEach { File(imageDirectory, it).delete() }
+                    return null
+                }
+                val extension = ClipboardImagePolicy.extensionForMime(detectedMime)
+                var imageFile = File(imageDirectory, "mozera_${stamp}_${System.nanoTime() % 100000}$extension")
+                var suffix = 1
+                while (imageFile.exists()) {
+                    imageFile = File(imageDirectory, "mozera_${stamp}_${System.nanoTime() % 100000}_${suffix++}$extension")
+                }
+                if (!tempFile.renameTo(imageFile)) {
+                    tempFile.delete()
+                    return "تعذر حفظ الصورة"
+                }
+                val added = ClipboardImageHashPolicy.add(reconciled.images, reconciled.bindings, imageFile.name, dedupeKey)
+                val pinned = prefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
+                val evicted = ClipboardImageHashPolicy.evictionTargets(
+                    added.images, pinned, protectedNames = setOf(imageFile.name)
+                )
+                val afterEviction = ClipboardImageHashPolicy.remove(added, evicted)
+                // Commit state first, then delete files: a crash between the two
+                // leaves only orphans, which reconcile removes on the next run.
+                val committed = prefs.edit()
+                    .putStringSet("images", afterEviction.images)
+                    .putStringSet("image_hash_bindings", ClipboardImageHashPolicy.encodeBindings(afterEviction.bindings))
+                    .putStringSet("image_hashes", afterEviction.hashes)
+                    .commit()
+                if (!committed) {
+                    imageFile.delete()
+                    return "تعذر حفظ بيانات الصورة"
+                }
+                evicted.forEach { File(imageDirectory, it).delete() }
+                reconciled.orphanFiles.forEach { if (it != imageFile.name) File(imageDirectory, it).delete() }
+                null
             }
-            // Real pixel decode probe: corrupt or unsupported files never enter the grid.
-            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            android.graphics.BitmapFactory.decodeFile(imageFile.absolutePath, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                imageFile.delete()
-                return "تعذر فك ترميز الصورة"
-            }
-            val hash = digest.digest().joinToString("") { "%02x".format(it) }
-            val dedupeKey = ClipboardImagePolicy.dedupeKey(imageFile.length(), hash)
-            val prefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
-            val hashes = (prefs.getStringSet("image_hashes", emptySet()) ?: emptySet()).toMutableSet()
-            if (dedupeKey in hashes) {
-                imageFile.delete()
-                return null
-            }
-            val images = (prefs.getStringSet("images", emptySet()) ?: emptySet()).toMutableSet()
-            images.add(imageFile.name)
-            hashes.add(dedupeKey)
-            val pinned = prefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
-            val excess = ClipboardImagePolicy.evictionCount(images.size, pinned.size)
-            images.filterNot { it in pinned }.sorted().take(excess).forEach { oldName ->
-                File(imageDirectory, oldName).delete()
-                images.remove(oldName)
-            }
-            prefs.edit()
-                .putStringSet("images", images)
-                .putStringSet("image_hashes", hashes)
-                .apply()
-            null
         } catch (error: Exception) {
             error.localizedMessage ?: "خطأ"
         }

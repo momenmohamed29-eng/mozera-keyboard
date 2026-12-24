@@ -3,16 +3,24 @@ package com.liquidglass.keyboard
 /**
  * Pure rules for the opt-in MediaStore screenshot discovery lifecycle.
  *
- * Two phases per open:
- *  1. Retry phase: previously failed items are retried independently of the
- *     main cursor, so cursor advancement cannot strand them.
- *  2. Scan phase: new items newer than the composite cursor are processed;
- *     failures are recorded for the next retry phase.
+ * Two phases per run:
+ *  1. Retry phase: pending failures are retried independently of the main
+ *     cursor, oldest first by (dateAddedMs, id), so newer items cannot starve
+ *     older pending work. Retrying an item updates it in place and never needs
+ *     extra storage capacity.
+ *  2. Discovery phase: items newer than the composite cursor are processed in
+ *     ascending (dateAddedMs, id) order. Successes advance the cursor.
+ *     Failures are recorded in `screenshot_failed_imports` before the cursor
+ *     advances past them.
  *
- * Cursor: composite (dateAddedMs, id) distinguishes identical timestamps.
- * Failed entries: "ms:id:attempts"; abandoned after MAX_FAILED_RETRIES.
- * Overflow: deterministic eviction of the entry with the most attempts
- * (tie-break: smallest ms then id); never random.
+ * Capacity: the failed set holds at most [MAX_FAILED_SET_SIZE] valid entries.
+ * Existing pending entries are never evicted. If a new failed screenshot
+ * cannot be recorded because the set is full, discovery pauses (the cursor
+ * does not advance past that item) until retry processing frees capacity.
+ *
+ * Persistence: entries are encoded "ms:id:attempts". Malformed, partial or
+ * duplicate entries are sanitized away on load so corrupted state cannot fill
+ * the queue or silently skip screenshots.
  */
 object ScreenshotImportPolicy {
     const val MAX_IMPORTS_PER_RUN: Int = 10
@@ -39,6 +47,14 @@ object ScreenshotImportPolicy {
     fun withinRetryBudget(retriedCount: Int): Boolean =
         retriedCount < MAX_IMPORTS_PER_RUN
 
+    /**
+     * The cursor may move past an item only when the item was imported or its
+     * failure was durably queued for retry. It never moves past an unrecorded
+     * failure.
+     */
+    fun shouldAdvanceCursor(imported: Boolean, failureRecorded: Boolean): Boolean =
+        imported || failureRecorded
+
     fun failedEntry(ms: Long, id: Long, attempts: Int): String = "$ms:$id:$attempts"
 
     fun parseFailedEntry(entry: String): Triple<Long, Long, Int>? {
@@ -47,13 +63,60 @@ object ScreenshotImportPolicy {
         val ms = parts[0].toLongOrNull() ?: return null
         val id = parts[1].toLongOrNull() ?: return null
         val attempts = parts[2].toIntOrNull() ?: return null
+        if (ms < 0L || id < 0L || attempts < 1) return null
+        if (failedEntry(ms, id, attempts) != entry) return null
         return Triple(ms, id, attempts)
     }
 
-    // Back-compat helpers
-    fun shouldImport(dateAddedMs: Long, lastImportedMs: Long): Boolean =
-        dateAddedMs > lastImportedMs
+    /**
+     * Drops malformed entries and collapses duplicates for the same item,
+     * keeping the highest attempt count. Valid entries are never dropped.
+     */
+    fun sanitizeFailedEntries(raw: Set<String>?): Set<String> {
+        if (raw == null) return emptySet()
+        val best = linkedMapOf<Pair<Long, Long>, Int>()
+        for (entry in raw) {
+            val parsed = parseFailedEntry(entry) ?: continue
+            val key = parsed.first to parsed.second
+            val previous = best[key]
+            if (previous == null || parsed.third > previous) best[key] = parsed.third
+        }
+        return best.entries.map { failedEntry(it.key.first, it.key.second, it.value) }.toSet()
+    }
 
-    fun nextCursorMs(current: Long, dateAddedMs: Long, imported: Boolean): Long =
-        if (imported && dateAddedMs > current) dateAddedMs else current
+    fun hasFailure(failedEntries: Set<String>, ms: Long, id: Long): Boolean =
+        failedEntries.any {
+            parseFailedEntry(it)?.let { parsed -> parsed.first == ms && parsed.second == id } == true
+        }
+
+    /**
+     * Returns the new failed set with [ms:id] recorded/updated, or null when
+     * the item is new and the queue is already at capacity. Existing entries
+     * are replaced in place (never evicted), and malformed entries do not
+     * consume capacity.
+     */
+    fun recordFailure(
+        current: Set<String>,
+        ms: Long,
+        id: Long,
+        attempts: Int
+    ): Set<String>? {
+        if (attempts < 1) return null
+        val valid = sanitizeFailedEntries(current)
+        val sameItem = valid.filter {
+            parseFailedEntry(it)?.let { parsed -> parsed.first == ms && parsed.second == id } == true
+        }.toSet()
+        if (sameItem.isEmpty() && valid.size >= MAX_FAILED_SET_SIZE) return null
+        return (valid - sameItem) + failedEntry(ms, id, attempts)
+    }
+
+    fun removeFailure(current: Set<String>, ms: Long, id: Long): Set<String> =
+        sanitizeFailedEntries(current).filterNot {
+            parseFailedEntry(it)?.let { parsed -> parsed.first == ms && parsed.second == id } == true
+        }.toSet()
+
+    /** Pending entries in deterministic oldest-first (dateAddedMs, id) order. */
+    fun pendingOrder(failedEntries: Set<String>): List<Triple<Long, Long, Int>> =
+        sanitizeFailedEntries(failedEntries).mapNotNull { parseFailedEntry(it) }
+            .sortedWith(compareBy({ it.first }, { it.second }))
 }

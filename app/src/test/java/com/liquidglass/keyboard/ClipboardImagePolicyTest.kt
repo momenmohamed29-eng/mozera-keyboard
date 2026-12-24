@@ -22,6 +22,8 @@ class ClipboardImagePolicyTest {
         assertTrue(ClipboardImagePolicy.isSupportedImageMime("image/png"))
         assertFalse(ClipboardImagePolicy.isSupportedImageMime("text/plain"))
         assertFalse(ClipboardImagePolicy.isSupportedImageMime("application/pdf"))
+        assertFalse(ClipboardImagePolicy.isSupportedImageMime("image/tiff"))
+        assertFalse(ClipboardImagePolicy.isSupportedImageMime("image/*"))
         assertFalse(ClipboardImagePolicy.isSupportedImageMime(null))
     }
 

@@ -22,8 +22,17 @@ object ClipboardImagePolicy {
         "image/bmp" to ".bmp"
     )
 
-    fun isSupportedImageMime(mime: String?): Boolean =
-        mime != null && mime.lowercase().startsWith("image/") && mime.isNotBlank()
+    /** Formats whose content is reliably detected and decodable on Android. */
+    private val supportedMimes = extensionByMime.keys
+
+    /**
+     * True only for concrete, supported image MIME types. Image wildcards
+     * are never treated as a real detected format.
+     */
+    fun isSupportedImageMime(mime: String?): Boolean {
+        val normalized = mime?.trim()?.lowercase()?.substringBefore(';')?.trim() ?: return false
+        return normalized in supportedMimes
+    }
 
     fun extensionForMime(mime: String?): String =
         extensionByMime[mime?.lowercase()?.substringBefore(';')?.trim()] ?: ".img"
