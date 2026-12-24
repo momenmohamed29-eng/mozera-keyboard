@@ -10,7 +10,6 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.net.Uri
 import android.content.ClipboardManager
-import android.app.AlertDialog
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -220,6 +219,7 @@ class LiquidGlassImeService : InputMethodService() {
     private var isTranslationLangSheetVisible = false
     private var translationLangSheetSource = true
     private var isVoicePanelVisible = false
+    private var isTextEditSheetVisible = false
     private var voiceRecognitionController: VoiceRecognitionController? = null
     private var voiceIsListening = false
     private var pendingVoiceStart = false
@@ -373,6 +373,14 @@ class LiquidGlassImeService : InputMethodService() {
                 root.addView(createTranslationPanel())
             }
             root.addView(topBar)
+        }
+
+        if (isTextEditSheetVisible && !isClipboardPanelVisible &&
+            !isTranslationPanelVisible && !isTranslationLangSheetVisible &&
+            !isQuickSettingsVisible && !isVoicePanelVisible &&
+            !isEmojiPanelVisible && !isStickerPanelVisible
+        ) {
+            root.addView(createTextEditSheet())
         }
 
         if (isQuickSettingsVisible && !isClipboardPanelVisible) {
@@ -655,12 +663,12 @@ class LiquidGlassImeService : InputMethodService() {
             setTextColor(getColor(R.color.mozera_text_primary))
             includeFontPadding = false
             gravity = Gravity.CENTER
-            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(getColor(R.color.mozera_wine), getColor(R.color.mozera_wine_deep))).apply {
-                cornerRadius = dp(14).toFloat()
-                setStroke(dp(1), getColor(R.color.mozera_accent_soft))
-            }
-            elevation = dp(4).toFloat()
+            // One identity with every other key — never a wine slab
+            // (v25 audit: the last wine leftover in the whole keyboard).
+            background = if (HonorGlassBridge.isAvailable()) clearGlassKeyDrawable(false)
+                else glassKeyDrawable(false, false)
+            elevation = dp(1).toFloat()
+            HonorGlassBridge.applyKeyMaterial(this, 14)
             contentDescription = "إدخال أو إرسال"
             enterButton = this
         }
@@ -1849,25 +1857,38 @@ class LiquidGlassImeService : InputMethodService() {
                 translationErrorNotified = false
                 isQuickSettingsVisible = false
                 isClipboardPanelVisible = false
+                isTextEditSheetVisible = false
                 isTranslationPanelVisible = true
                 setInputView(onCreateInputView())
             }
             "stickers" -> {
                 isStickerPanelVisible = true
                 isEmojiPanelVisible = false
+                isTextEditSheetVisible = false
                 setInputView(onCreateInputView())
             }
             "emoji" -> {
                 isEmojiPanelVisible = true
                 isStickerPanelVisible = false
+                isTextEditSheetVisible = false
                 setInputView(onCreateInputView())
             }
             "clipboard" -> {
                 isQuickSettingsVisible = false
                 isClipboardPanelVisible = true
+                isTextEditSheetVisible = false
                 setInputView(onCreateInputView())
             }
-            "text_edit" -> showTextEditDialog()
+            "text_edit" -> {
+                isTextEditSheetVisible = true
+                isQuickSettingsVisible = false
+                isClipboardPanelVisible = false
+                isTranslationPanelVisible = false
+                isTranslationLangSheetVisible = false
+                isEmojiPanelVisible = false
+                isStickerPanelVisible = false
+                setInputView(onCreateInputView())
+            }
             "voice" -> launchVoiceInput()
             "settings" -> {
                 isQuickSettingsVisible = false
@@ -1935,38 +1956,6 @@ class LiquidGlassImeService : InputMethodService() {
         val locale = Locale.forLanguageTag(code)
         val name = locale.getDisplayLanguage(Locale("ar")).ifBlank { code }
         return "$name (${code})"
-    }
-
-    private fun showTranslationLanguagePicker(source: Boolean) {
-        runCatching {
-            val supported = com.google.mlkit.nl.translate.TranslateLanguage.getAllLanguages().sorted()
-            val codes = if (source) listOf("auto") + supported else supported
-            val labels = codes.map { translationLanguageLabel(it) }.toTypedArray()
-            val current = if (source) translationSourceLanguage else translationTargetLanguage
-            val selected = codes.indexOf(current).coerceAtLeast(0)
-            AlertDialog.Builder(this)
-                .setTitle(if (source) "لغة النص الأصلي" else "لغة الترجمة")
-                .setSingleChoiceItems(labels, selected) { dialog, which ->
-                    if (which in codes.indices) {
-                        clearLiveComposition()
-                        if (source) translationSourceLanguage = codes[which]
-                        else {
-                            translationTargetLanguage = codes[which]
-                            KeyboardPrefs.setTranslationTarget(this, translationTargetLanguage)
-                        }
-                        dialog.dismiss()
-                        handler.post {
-                            if (isInputViewShown) setInputView(onCreateInputView())
-                        }
-                    } else {
-                        dialog.dismiss()
-                    }
-                }
-                .setNegativeButton("إلغاء", null)
-                .show()
-        }.onFailure {
-            showToolbarMessage("تعذر فتح قائمة اللغات. حاول مرة أخرى.")
-        }
     }
 
     private fun isWordBoundary(value: String): Boolean =
@@ -2222,9 +2211,12 @@ class LiquidGlassImeService : InputMethodService() {
                 addTextChangedListener(object : android.text.TextWatcher {
                     override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
                     override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
-                        clipboardSearchQuery = s?.toString().orEmpty()
-                    }
-                    override fun afterTextChanged(s: android.text.Editable?) {
+                        val text = s?.toString().orEmpty()
+                        // Guard: the initial setText after a rebuild equals the
+                        // stored query — without it the field reschedules itself
+                        // forever (rebuild loop).
+                        if (text == clipboardSearchQuery) return
+                        clipboardSearchQuery = text
                         clipboardSearchRebuild?.let { handler.removeCallbacks(it) }
                         val rebuild = Runnable {
                             if (isClipboardPanelVisible) setInputView(onCreateInputView())
@@ -2232,6 +2224,7 @@ class LiquidGlassImeService : InputMethodService() {
                         clipboardSearchRebuild = rebuild
                         handler.postDelayed(rebuild, 350)
                     }
+                    override fun afterTextChanged(s: android.text.Editable?) = Unit
                 })
             }
             clipboardSearchField = field
@@ -2265,6 +2258,13 @@ class LiquidGlassImeService : InputMethodService() {
                 leftMargin = dp(4)
                 rightMargin = dp(2)
             })
+        folderRow.addView(mini("＋ جديد", onClick =  {
+            clipboardAddingFolder = true
+            setInputView(onCreateInputView())
+        }), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+            leftMargin = dp(2)
+            rightMargin = dp(2)
+        })
         panel.addView(HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -2331,14 +2331,7 @@ class LiquidGlassImeService : InputMethodService() {
                     isHorizontalScrollBarEnabled = false
                     addView(manageRow)
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)))
-            } else {
-                panel.addView(mini("＋ مجلد جديد", onClick =  {
-                    clipboardAddingFolder = true
-                    setInputView(onCreateInputView())
-                }), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)))
             }
-        } else if (clipboardAddingFolder.not() && !clipboardManageFolders) {
-            // quick affordance when manage is off: long strip already has ＋
         }
 
         if (!smartOn) {
@@ -2390,7 +2383,7 @@ class LiquidGlassImeService : InputMethodService() {
         val historyAll = ClipboardHistoryCodec.decode(
             historyPrefs.getString("text_history_v2", "").orEmpty()
         )
-        val history = historyAll.filter { matches(it) }
+        val history = historyAll.filter { matches(it) && it != currentClip }
             .let { if (clipboardSortNewest) it else it.reversed() }
             .take(if (query.isEmpty()) 6 else 20)
         history.forEach { entry ->
@@ -2892,17 +2885,9 @@ class LiquidGlassImeService : InputMethodService() {
             )
             val flags = android.view.inputmethod.InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION
             val inserted = currentInputConnection?.commitContent(info, flags, null) == true
-            if (!inserted) {
-                android.widget.Toast.makeText(
-                    this, "التطبيق لا يدعم إدراج الصور مباشرة.",
-                    android.widget.Toast.LENGTH_SHORT
-                ).show()
-            }
+            if (!inserted) showToolbarMessage("التطبيق لا يدعم إدراج الصور مباشرة.")
         } catch (t: Throwable) {
-            android.widget.Toast.makeText(
-                this, "تعذر إدراج الصورة.",
-                android.widget.Toast.LENGTH_SHORT
-            ).show()
+            showToolbarMessage("تعذر إدراج الصورة.")
         }
     }
 
@@ -3015,35 +3000,38 @@ class LiquidGlassImeService : InputMethodService() {
         }
     }
 
-    private fun showClipboardDialog() {
-        val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        val text = if (clipboard.hasPrimaryClip()) {
-            clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-        } else ""
-        val options = if (text.isBlank()) arrayOf("لا يوجد نص حالي في الحافظة") else arrayOf("لصق النص الحالي", "نسخ النص المحدد")
-        AlertDialog.Builder(this)
-            .setTitle("الحافظة")
-            .setItems(options) { _, which ->
-                if (text.isNotBlank() && which == 0) currentInputConnection?.commitText(text, 1)
-                else if (which == 1) copySelectedText()
+    /**
+     * Inline text-edit row (v25): the old AlertDialog never opened inside an
+     * IME window — copy/cut/paste/select-all now live in this glass strip.
+     */
+    private fun createTextEditSheet(): View {
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = panelSurface(14, true)
+        }
+        HonorGlassBridge.applyBodyMaterial(sheet, 14)
+        fun action(label: String, id: Int) = makeActionButton(label) {
+            if (isSensitiveEditor()) {
+                showToolbarMessage("أدوات النص متوقفة داخل الحقول الحساسة.")
+                return@makeActionButton
             }
-            .setNegativeButton("إغلاق", null)
-            .show()
-    }
-
-    private fun showTextEditDialog() {
-        val actions = arrayOf("نسخ", "قص", "لصق", "تحديد الكل")
-        val ids = intArrayOf(android.R.id.copy, android.R.id.cut, android.R.id.paste, android.R.id.selectAll)
-        AlertDialog.Builder(this)
-            .setTitle("تعديل النص")
-            .setItems(actions) { _, which ->
-                currentInputConnection?.performContextMenuAction(ids[which])
-            }
-            .show()
-    }
-
-    private fun copySelectedText() {
-        currentInputConnection?.performContextMenuAction(android.R.id.copy)
+            currentInputConnection?.performContextMenuAction(id)
+        }
+        sheet.addView(action("نسخ", android.R.id.copy),
+            LinearLayout.LayoutParams(0, dp(38), 1f))
+        sheet.addView(action("قص", android.R.id.cut),
+            LinearLayout.LayoutParams(0, dp(38), 1f))
+        sheet.addView(action("لصق", android.R.id.paste),
+            LinearLayout.LayoutParams(0, dp(38), 1f))
+        sheet.addView(action("تحديد الكل", android.R.id.selectAll),
+            LinearLayout.LayoutParams(0, dp(46), 1.3f))
+        sheet.addView(makeActionButton("×") {
+            isTextEditSheetVisible = false
+            setInputView(onCreateInputView())
+        }, LinearLayout.LayoutParams(dp(40), dp(38)))
+        return sheet
     }
 
     private fun showToolbarMessage(message: String) {
