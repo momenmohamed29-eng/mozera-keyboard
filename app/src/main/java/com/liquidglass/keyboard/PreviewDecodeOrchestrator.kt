@@ -27,8 +27,20 @@ internal data class PreviewFileIdentity(
  * published/cached only when:
  *  - the file existed with a usable fingerprint before and after decode,
  *  - both metadata fingerprints are equal,
- *  - no cache invalidation happened during the decode.
- * Rejected bitmaps are always released and never delivered to callbacks.
+ *  - no invalidation for that file (or a global invalidation) happened during
+ *    the decode,
+ *  - the operation is still the active operation for its metadata key.
+ *
+ * Invalidation is per-file by default. Each file has a monotonic generation
+ * counter entry that exists only while at least one operation for that file is
+ * still outstanding, so the generation map cannot grow without bound and an
+ * obsolete operation can never become valid again through generation reuse.
+ * In-flight operations are identified by object identity, not only by cache
+ * key: invalidating a file detaches its active in-flight entries so a later
+ * request starts a fresh decode immediately, while the old operation keeps its
+ * own callback group and can never remove or overwrite the new operation's
+ * in-flight/cache/validation state. Rejected bitmaps are always released
+ * exactly once and never delivered to callbacks.
  */
 internal class PreviewDecodeOrchestrator<T>(
     private val executor: (Runnable) -> Unit,
@@ -40,6 +52,21 @@ internal class PreviewDecodeOrchestrator<T>(
     cacheCapacity: Int = 32,
     failureCapacity: Int = 32
 ) {
+    private data class ValidatedEntry(val fingerprint: String, val operationId: Long)
+
+    private class DecodeOperation<T>(
+        val id: Long,
+        val fileName: String,
+        val key: String,
+        val fingerprint: String,
+        val generation: Long,
+        val globalEpoch: Long,
+        val reqEdgePx: Int
+    ) {
+        val callbacks = mutableListOf<(T?) -> Unit>()
+        var cancelled: Boolean = false
+    }
+
     private val lock = Any()
     private val cacheLimit = cacheCapacity.coerceAtLeast(1)
     private val failureLimit = failureCapacity.coerceAtLeast(1)
@@ -51,9 +78,14 @@ internal class PreviewDecodeOrchestrator<T>(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
             size > failureLimit
     }
-    private val validated = HashMap<String, String>()
-    private val inFlight = HashMap<String, MutableList<(T?) -> Unit>>()
-    private var invalidationEpoch = 0L
+    private val validated = HashMap<String, ValidatedEntry>()
+    private val inFlight = HashMap<String, DecodeOperation<T>>()
+    /** Monotonic per-file invalidations. Entries are kept only while operations are outstanding. */
+    private val fileGenerations = HashMap<String, Long>()
+    private val outstandingOpsByFile = HashMap<String, Int>()
+    private var nextGeneration = 0L
+    private var nextOperationId = 0L
+    private var globalEpoch = 0L
 
     private fun safeProbe(fileName: String): PreviewFileIdentity =
         runCatching { probe(fileName) }
@@ -61,6 +93,21 @@ internal class PreviewDecodeOrchestrator<T>(
 
     private fun keyFor(fileName: String, identity: PreviewFileIdentity): String =
         ClipboardThumbnailCachePolicy.key(fileName, identity.sizeBytes, identity.lastModifiedMs)
+
+    private fun currentGeneration(fileName: String): Long =
+        fileGenerations[fileName] ?: 0L
+
+    private fun removeCacheAndFailuresForFile(fileName: String) {
+        val prefix = "$fileName:"
+        val cacheIterator = cache.keys.iterator()
+        while (cacheIterator.hasNext()) {
+            if (cacheIterator.next().startsWith(prefix)) cacheIterator.remove()
+        }
+        val failureIterator = failures.keys.iterator()
+        while (failureIterator.hasNext()) {
+            if (failureIterator.next().startsWith(prefix)) failureIterator.remove()
+        }
+    }
 
     fun state(fileName: String): ClipboardImagePreviewPolicy.PreviewState {
         synchronized(lock) {
@@ -70,11 +117,11 @@ internal class PreviewDecodeOrchestrator<T>(
                 ?: return ClipboardImagePreviewPolicy.PreviewState.MISSING
             val key = keyFor(fileName, identity)
             val cached = cache[key]
-            if (cached != null && isUsable(cached) && validated[fileName] == fingerprint) {
+            val entry = validated[fileName]
+            if (cached != null && isUsable(cached) && entry?.fingerprint == fingerprint) {
                 return ClipboardImagePreviewPolicy.PreviewState.READY
             }
-            val stale = validated[fileName]
-            if (stale != null && stale != fingerprint) validated.remove(fileName)
+            if (entry != null && entry.fingerprint != fingerprint) validated.remove(fileName)
             return if (failures.containsKey(key)) {
                 ClipboardImagePreviewPolicy.PreviewState.FAILED
             } else {
@@ -91,9 +138,10 @@ internal class PreviewDecodeOrchestrator<T>(
             val fingerprint = identity.fingerprint ?: return null
             val key = keyFor(fileName, identity)
             val value = cache[key]
-            if (value != null && isUsable(value) && validated[fileName] == fingerprint) return value
+            val entry = validated[fileName]
+            if (value != null && isUsable(value) && entry?.fingerprint == fingerprint) return value
             if (value != null) cache.remove(key)
-            if (validated[fileName] != fingerprint) validated.remove(fileName)
+            if (entry != null && entry.fingerprint != fingerprint) validated.remove(fileName)
             return null
         }
     }
@@ -102,7 +150,9 @@ internal class PreviewDecodeOrchestrator<T>(
         val startIdentity: PreviewFileIdentity
         val startFingerprint: String
         val key: String
-        val startEpoch: Long
+        val startGeneration: Long
+        val startGlobalEpoch: Long
+        val operation: DecodeOperation<T>
         synchronized(lock) {
             startIdentity = safeProbe(fileName)
             if (!startIdentity.isUsableFile) {
@@ -115,7 +165,8 @@ internal class PreviewDecodeOrchestrator<T>(
             }
             key = keyFor(fileName, startIdentity)
             val cached = cache[key]
-            if (cached != null && isUsable(cached) && validated[fileName] == startFingerprint) {
+            val entry = validated[fileName]
+            if (cached != null && isUsable(cached) && entry?.fingerprint == startFingerprint) {
                 deliver { callback(cached) }
                 return
             }
@@ -124,13 +175,29 @@ internal class PreviewDecodeOrchestrator<T>(
                 deliver { callback(null) }
                 return
             }
-            startEpoch = invalidationEpoch
+            startGeneration = currentGeneration(fileName)
+            startGlobalEpoch = globalEpoch
             val existing = inFlight[key]
-            if (existing != null) {
-                existing.add(callback)
+            if (existing != null &&
+                !existing.cancelled &&
+                existing.generation == startGeneration &&
+                existing.globalEpoch == startGlobalEpoch
+            ) {
+                existing.callbacks.add(callback)
                 return
             }
-            inFlight[key] = mutableListOf(callback)
+            operation = DecodeOperation<T>(
+                id = ++nextOperationId,
+                fileName = fileName,
+                key = key,
+                fingerprint = startFingerprint,
+                generation = startGeneration,
+                globalEpoch = startGlobalEpoch,
+                reqEdgePx = reqEdgePx
+            )
+            operation.callbacks.add(callback)
+            inFlight[key] = operation
+            outstandingOpsByFile[fileName] = (outstandingOpsByFile[fileName] ?: 0) + 1
         }
 
         executor(Runnable {
@@ -148,32 +215,47 @@ internal class PreviewDecodeOrchestrator<T>(
             var publish: T? = null
             var callbacks: List<(T?) -> Unit> = emptyList()
             synchronized(lock) {
-                val epochValid = invalidationEpoch == startEpoch
+                val generationValid = currentGeneration(fileName) == startGeneration
+                val globalValid = globalEpoch == startGlobalEpoch
+                val operationValid = !operation.cancelled && generationValid && globalValid
                 val usable = isUsable(decoded)
-                val accepted = stableBeforeAfter && epochValid && usable && decoded != null
+                val accepted = stableBeforeAfter && operationValid && usable && decoded != null
                 if (accepted && decoded != null && afterFingerprint != null) {
                     cache[key] = decoded
                     failures.remove(key)
-                    validated[fileName] = afterFingerprint
+                    validated[fileName] = ValidatedEntry(afterFingerprint, operation.id)
                     publish = decoded
                 } else {
                     if (decoded != null) runCatching { releaser(decoded) }
-                    if (stableBeforeAfter && epochValid) {
+                    val ownsValidated = validated[fileName]?.operationId == operation.id
+                    if (stableBeforeAfter && operationValid) {
                         // Stable file that genuinely failed to decode: bounded
                         // negative cache prevents repeated decode loops.
                         failures[key] = true
-                        if (validated[fileName] == beforeFingerprint) validated.remove(fileName)
+                        if (ownsValidated) validated.remove(fileName)
                     } else {
                         // Changed, disappeared or invalidated during decode:
-                        // never cache failure or publish; leave replacement state intact.
-                        if (beforeFingerprint != null && validated[fileName] == beforeFingerprint) {
-                            validated.remove(fileName)
-                        }
+                        // never cache failure or publish; only clear validation
+                        // state owned by this exact operation.
+                        if (ownsValidated) validated.remove(fileName)
                     }
                     publish = null
                 }
-                val pending = inFlight.remove(key)
-                if (pending != null) callbacks = pending.toList()
+                callbacks = operation.callbacks.toList()
+                // Remove only this exact operation; a newer operation may own
+                // the same metadata key after an invalidation.
+                if (inFlight[key] === operation) {
+                    inFlight.remove(key)
+                }
+                val remaining = (outstandingOpsByFile[fileName] ?: 1) - 1
+                if (remaining <= 0) {
+                    outstandingOpsByFile.remove(fileName)
+                    // No operation for this file is outstanding anymore, so no
+                    // stale operation can compare against this generation key.
+                    fileGenerations.remove(fileName)
+                } else {
+                    outstandingOpsByFile[fileName] = remaining
+                }
             }
             val result = publish
             deliver {
@@ -183,32 +265,58 @@ internal class PreviewDecodeOrchestrator<T>(
     }
 
     /**
-     * Invalidates cache, failure entry and validated fingerprint for [fileName]
-     * (and optional exact [cacheKey]) and bumps the epoch so any decode already
-     * in flight cannot publish an outdated bitmap afterwards.
+     * Targeted invalidation by default: clears cache, failure entries and
+     * validated fingerprint for [fileName] only, bumps that file's generation
+     * and detaches that file's active in-flight operations so they reject
+     * their result and later requests start fresh decodes. Unrelated files
+     * are never affected.
+     *
+     * With [fileName] == null and [cacheKey] == null this is an explicit full
+     * invalidation: all caches/validation are cleared and every in-flight
+     * operation is detached and rejected via the global epoch.
+     *
+     * With [fileName] == null and a non-null [cacheKey] only that exact cache
+     * key and its in-flight operation are invalidated.
      */
     fun invalidate(fileName: String? = null, cacheKey: String? = null) {
         synchronized(lock) {
-            invalidationEpoch += 1L
             if (fileName != null) {
                 validated.remove(fileName)
-                val prefix = "$fileName:"
-                val cacheIterator = cache.keys.iterator()
-                while (cacheIterator.hasNext()) {
-                    if (cacheIterator.next().startsWith(prefix)) cacheIterator.remove()
+                removeCacheAndFailuresForFile(fileName)
+                if ((outstandingOpsByFile[fileName] ?: 0) > 0) {
+                    fileGenerations[fileName] = ++nextGeneration
                 }
-                val failureIterator = failures.keys.iterator()
-                while (failureIterator.hasNext()) {
-                    if (failureIterator.next().startsWith(prefix)) failureIterator.remove()
+                val iterator = inFlight.values.iterator()
+                while (iterator.hasNext()) {
+                    val operation = iterator.next()
+                    if (operation.fileName == fileName) {
+                        operation.cancelled = true
+                        iterator.remove()
+                    }
                 }
+            } else if (cacheKey == null) {
+                globalEpoch += 1L
+                validated.clear()
+                cache.clear()
+                failures.clear()
+                inFlight.values.forEach { it.cancelled = true }
+                inFlight.clear()
             }
             if (cacheKey != null) {
                 cache.remove(cacheKey)
                 failures.remove(cacheKey)
+                val operation = inFlight[cacheKey]
+                if (operation != null) {
+                    operation.cancelled = true
+                    inFlight.remove(cacheKey)
+                }
             }
         }
     }
 
     /** Test/observation helper: current bounded cache size. */
     fun cachedEntryCount(): Int = synchronized(lock) { cache.size }
+
+    /** Test/observation helper: number of per-file generation entries kept. */
+    fun trackedGenerationCount(): Int = synchronized(lock) { fileGenerations.size }
 }

@@ -1,5 +1,9 @@
 package com.liquidglass.keyboard
 
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -7,31 +11,61 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PreviewDecodeOrchestratorTest {
-    private class Harness {
+    private class Harness(cacheCapacity: Int = 32) {
         val identities = mutableMapOf<String, PreviewFileIdentity?>(
-            FILE to PreviewFileIdentity(true, 100L, 1000L)
+            FILE to PreviewFileIdentity(true, 100L, 1000L),
+            OTHER to PreviewFileIdentity(true, 100L, 1000L)
         )
         val tasks = ArrayDeque<Runnable>()
-        val recycled = mutableListOf<String>()
-        var decode: (String, Int) -> String? = { _, _ -> "bitmap-1" }
-        var decoderCalls = 0
+        val recycled: MutableList<String> = Collections.synchronizedList(mutableListOf())
+        @Volatile var decode: (String, Int) -> String? = { _, _ -> "bitmap-1" }
+        private val calls = AtomicInteger()
+        val decoderCalls: Int get() = calls.get()
 
         val orchestrator = PreviewDecodeOrchestrator<String>(
-            executor = { task -> tasks.addLast(task) },
+            executor = { task -> synchronized(tasks) { tasks.addLast(task) } },
             probe = { name -> identities[name] ?: PreviewFileIdentity(false, 0L, 0L) },
             decoder = { name, edge ->
-                decoderCalls++
+                calls.incrementAndGet()
                 decode(name, edge)
             },
             releaser = { bitmap -> recycled.add(bitmap) },
             isUsable = { bitmap -> bitmap != null && bitmap != "invalid" },
-            deliver = { action -> action() }
+            deliver = { action -> action() },
+            cacheCapacity = cacheCapacity
         )
 
         fun runNextTask() {
-            assertTrue("expected a queued decode task", tasks.isNotEmpty())
-            tasks.removeFirst().run()
+            val task = synchronized(tasks) {
+                assertTrue("expected a queued decode task", tasks.isNotEmpty())
+                tasks.removeFirst()
+            }
+            task.run()
         }
+
+        fun startNextTask(): Thread {
+            val task = synchronized(tasks) {
+                assertTrue("expected a queued decode task", tasks.isNotEmpty())
+                tasks.removeFirst()
+            }
+            return Thread(task, "preview-test").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
+        fun pendingTaskCount(): Int = synchronized(tasks) { tasks.size }
+
+        fun hasPendingTasks(): Boolean = synchronized(tasks) { tasks.isNotEmpty() }
+    }
+
+    private fun awaitLatch(latch: CountDownLatch) {
+        assertTrue("decode barrier timed out", latch.await(5, TimeUnit.SECONDS))
+    }
+
+    private fun joinThread(thread: Thread) {
+        thread.join(5000)
+        assertFalse("decode thread did not finish", thread.isAlive)
     }
 
     @Test
@@ -175,30 +209,37 @@ class PreviewDecodeOrchestratorTest {
     @Test
     fun cacheInvalidationDuringInFlightDecodeCannotPublishOutdatedBitmap() {
         val h = Harness()
-        h.decode = { _, _ -> "outdated-bitmap" }
+        val calls = AtomicInteger()
+        h.decode = { _, _ ->
+            if (calls.incrementAndGet() == 1) "outdated-bitmap" else "fresh-bitmap"
+        }
         var first: String? = "unset"
         h.orchestrator.request(FILE, 96) { first = it }
-        assertEquals(1, h.tasks.size)
+        assertEquals(1, h.pendingTaskCount())
 
-        // Invalidate while decode is still running, then join the in-flight work.
+        // Invalidate while the old decode is still in flight, then request again.
         h.orchestrator.invalidate(FILE)
-        var joined: String? = "unset"
-        h.orchestrator.request(FILE, 96) { joined = it }
+        var afterInvalidation: String? = "unset"
+        h.orchestrator.request(FILE, 96) { afterInvalidation = it }
+        assertEquals("fresh request must schedule its own decode", 2, h.pendingTaskCount())
+
+        // Old operation completes first: rejected, released once, new intact.
         h.runNextTask()
         assertNull(first)
-        assertNull(joined)
+        assertEquals("unset", afterInvalidation)
         assertEquals(listOf("outdated-bitmap"), h.recycled)
         assertEquals(0, h.orchestrator.cachedEntryCount())
-        assertNull(h.orchestrator.cachedReady(FILE))
-        assertTrue(h.orchestrator.state(FILE) != ClipboardImagePreviewPolicy.PreviewState.READY)
 
-        // A later request decodes and publishes the fresh content.
-        h.decode = { _, _ -> "fresh-bitmap" }
-        var fresh: String? = null
-        h.orchestrator.request(FILE, 96) { fresh = it }
+        // Fresh operation completes and publishes.
         h.runNextTask()
-        assertEquals("fresh-bitmap", fresh)
+        assertEquals("fresh-bitmap", afterInvalidation)
         assertEquals("fresh-bitmap", h.orchestrator.cachedReady(FILE))
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.READY,
+            h.orchestrator.state(FILE)
+        )
+        assertEquals(1, h.orchestrator.cachedEntryCount())
+        assertEquals(listOf("outdated-bitmap"), h.recycled)
     }
 
     @Test
@@ -242,7 +283,325 @@ class PreviewDecodeOrchestratorTest {
         assertEquals(0, h.decoderCalls)
     }
 
+    // A. Per-file invalidation isolation
+    @Test
+    fun invalidatingFileARejectsOnlyAAndLeavesInFlightFileBAccepted() {
+        val h = Harness()
+        val aEntered = CountDownLatch(1)
+        val releaseA = CountDownLatch(1)
+        val bEntered = CountDownLatch(1)
+        val releaseB = CountDownLatch(1)
+        h.decode = { name, _ ->
+            when (name) {
+                FILE -> {
+                    aEntered.countDown()
+                    awaitLatch(releaseA)
+                    "bitmap-A"
+                }
+                OTHER -> {
+                    bEntered.countDown()
+                    awaitLatch(releaseB)
+                    "bitmap-B"
+                }
+                else -> null
+            }
+        }
+        var resultA: String? = "unset"
+        var resultB: String? = "unset"
+        h.orchestrator.request(FILE, 96) { resultA = it }
+        h.orchestrator.request(OTHER, 96) { resultB = it }
+        assertEquals(2, h.pendingTaskCount())
+
+        val threadA = h.startNextTask()
+        val threadB = h.startNextTask()
+        awaitLatch(aEntered)
+        awaitLatch(bEntered)
+
+        h.orchestrator.invalidate(FILE)
+        releaseA.countDown()
+        releaseB.countDown()
+        joinThread(threadA)
+        joinThread(threadB)
+
+        assertNull("invalidated file A must be rejected", resultA)
+        assertEquals("unrelated file B must still be delivered", "bitmap-B", resultB)
+        assertEquals("bitmap-B", h.orchestrator.cachedReady(OTHER))
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.READY,
+            h.orchestrator.state(OTHER)
+        )
+        assertNull(h.orchestrator.cachedReady(FILE))
+        assertEquals(1, h.orchestrator.cachedEntryCount())
+        assertEquals(listOf("bitmap-A"), h.recycled)
+    }
+
+    // B. Fresh request after invalidation
+    @Test
+    fun freshRequestAfterInvalidationStartsDistinctDecodeAndOldCannotOverwriteIt() {
+        val h = Harness()
+        val oldEntered = CountDownLatch(1)
+        val releaseOld = CountDownLatch(1)
+        val calls = AtomicInteger()
+        h.decode = { _, _ ->
+            if (calls.incrementAndGet() == 1) {
+                oldEntered.countDown()
+                awaitLatch(releaseOld)
+                "old-bitmap"
+            } else {
+                "new-bitmap"
+            }
+        }
+        var oldResult: String? = "unset"
+        h.orchestrator.request(FILE, 96) { oldResult = it }
+        val oldThread = h.startNextTask()
+        awaitLatch(oldEntered)
+
+        h.orchestrator.invalidate(FILE)
+        var newResult: String? = "unset"
+        h.orchestrator.request(FILE, 96) { newResult = it }
+        assertEquals("request after invalidation must start a new decode", 1, h.pendingTaskCount())
+
+        // Complete A-new while A-old is still blocked/running.
+        h.runNextTask()
+        assertEquals("new-bitmap", newResult)
+        assertEquals("new-bitmap", h.orchestrator.cachedReady(FILE))
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.READY,
+            h.orchestrator.state(FILE)
+        )
+        assertEquals(1, h.orchestrator.cachedEntryCount())
+
+        // A-old finishes later and must stay isolated from A-new.
+        releaseOld.countDown()
+        joinThread(oldThread)
+        assertNull(oldResult)
+        assertEquals(listOf("old-bitmap"), h.recycled)
+        assertEquals("new-bitmap", h.orchestrator.cachedReady(FILE))
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.READY,
+            h.orchestrator.state(FILE)
+        )
+        assertEquals(1, h.orchestrator.cachedEntryCount())
+
+        // New cached state serves later callers without decoding again.
+        var cachedResult: String? = null
+        h.orchestrator.request(FILE, 96) { cachedResult = it }
+        assertEquals("new-bitmap", cachedResult)
+        assertFalse(h.hasPendingTasks())
+        assertEquals(2, h.decoderCalls)
+    }
+
+    // C. Multiple callbacks and operation isolation
+    @Test
+    fun oldAndNewCallbackGroupsAreIsolatedAndCallbackErrorsDoNotBlockDelivery() {
+        val h = Harness()
+        val oldEntered = CountDownLatch(1)
+        val releaseOld = CountDownLatch(1)
+        val calls = AtomicInteger()
+        h.decode = { _, _ ->
+            if (calls.incrementAndGet() == 1) {
+                oldEntered.countDown()
+                awaitLatch(releaseOld)
+                "old-bitmap"
+            } else {
+                "new-bitmap"
+            }
+        }
+        val oldFirstCalls = AtomicInteger()
+        val oldSecondCalls = AtomicInteger()
+        val newFirstCalls = AtomicInteger()
+        val newSecondCalls = AtomicInteger()
+        var oldSecondResult: String? = "unset"
+        var newSecondResult: String? = "unset"
+        var oldFirstResult: String? = "unset"
+        var newFirstResult: String? = "unset"
+
+        h.orchestrator.request(FILE, 96) {
+            oldFirstCalls.incrementAndGet()
+            oldFirstResult = it
+            throw IllegalStateException("old callback failure")
+        }
+        h.orchestrator.request(FILE, 96) {
+            oldSecondCalls.incrementAndGet()
+            oldSecondResult = it
+        }
+        assertEquals("requests before invalidation share one operation", 1, h.pendingTaskCount())
+
+        val oldThread = h.startNextTask()
+        awaitLatch(oldEntered)
+        h.orchestrator.invalidate(FILE)
+
+        h.orchestrator.request(FILE, 96) {
+            newFirstCalls.incrementAndGet()
+            newFirstResult = it
+            throw IllegalStateException("new callback failure")
+        }
+        h.orchestrator.request(FILE, 96) {
+            newSecondCalls.incrementAndGet()
+            newSecondResult = it
+        }
+        assertEquals("requests after invalidation share one fresh operation", 1, h.pendingTaskCount())
+        assertEquals("old callbacks must not receive the new result yet", "unset", oldSecondResult)
+
+        h.runNextTask()
+        assertEquals(1, newFirstCalls.get())
+        assertEquals(1, newSecondCalls.get())
+        assertEquals("new-bitmap", newFirstResult)
+        assertEquals("new-bitmap", newSecondResult)
+
+        releaseOld.countDown()
+        joinThread(oldThread)
+        assertEquals(1, oldFirstCalls.get())
+        assertEquals(1, oldSecondCalls.get())
+        assertNull(oldFirstResult)
+        assertNull(oldSecondResult)
+        assertEquals(listOf("old-bitmap"), h.recycled)
+        assertEquals("new-bitmap", h.orchestrator.cachedReady(FILE))
+    }
+
+    // D. Cache and invalidation behavior
+    @Test
+    fun targetedInvalidationClearsOnlyTargetFileCacheAndFailureState() {
+        val h = Harness()
+        var failA = false
+        h.decode = { name, _ ->
+            if (name == FILE && failA) "invalid" else "bitmap-$name"
+        }
+        var resultA: String? = null
+        var resultB: String? = null
+        h.orchestrator.request(FILE, 96) { resultA = it }
+        h.orchestrator.request(OTHER, 96) { resultB = it }
+        h.runNextTask()
+        h.runNextTask()
+        assertEquals("bitmap-$FILE", resultA)
+        assertEquals("bitmap-$OTHER", resultB)
+        assertEquals(2, h.orchestrator.cachedEntryCount())
+
+        h.orchestrator.invalidate(FILE)
+        assertNull(h.orchestrator.cachedReady(FILE))
+        assertEquals("bitmap-$OTHER", h.orchestrator.cachedReady(OTHER))
+        assertEquals(1, h.orchestrator.cachedEntryCount())
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.READY,
+            h.orchestrator.state(OTHER)
+        )
+        // Other file remains a cache hit with no new decode.
+        var otherAgain: String? = null
+        h.orchestrator.request(OTHER, 96) { otherAgain = it }
+        assertEquals("bitmap-$OTHER", otherAgain)
+        assertFalse(h.hasPendingTasks())
+
+        // Target A now fails stably and enters the negative cache.
+        failA = true
+        h.identities[FILE] = PreviewFileIdentity(true, 100L, 9000L)
+        var failed: String? = "unset"
+        h.orchestrator.request(FILE, 96) { failed = it }
+        h.runNextTask()
+        assertNull(failed)
+        assertEquals(listOf("invalid"), h.recycled)
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.FAILED,
+            h.orchestrator.state(FILE)
+        )
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.READY,
+            h.orchestrator.state(OTHER)
+        )
+
+        // Invalidation clears only A's failure state; B stays cached.
+        h.orchestrator.invalidate(FILE)
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.LOADING,
+            h.orchestrator.state(FILE)
+        )
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.READY,
+            h.orchestrator.state(OTHER)
+        )
+        assertEquals("bitmap-$OTHER", h.orchestrator.cachedReady(OTHER))
+        assertNull(h.orchestrator.cachedReady(FILE))
+    }
+
+    @Test
+    fun repeatedInvalidationIsSafeAndGenerationMapIsPrunedAfterOutstandingWork() {
+        val h = Harness()
+        // Invalidation with no in-flight work must not accumulate generations.
+        h.orchestrator.invalidate(FILE)
+        h.orchestrator.invalidate(FILE)
+        assertEquals(0, h.orchestrator.trackedGenerationCount())
+
+        val oldEntered = CountDownLatch(1)
+        val releaseOld = CountDownLatch(1)
+        val calls = AtomicInteger()
+        h.decode = { _, _ ->
+            if (calls.incrementAndGet() == 1) {
+                oldEntered.countDown()
+                awaitLatch(releaseOld)
+                "old-bitmap"
+            } else {
+                "new-bitmap"
+            }
+        }
+        var oldResult: String? = "unset"
+        h.orchestrator.request(FILE, 96) { oldResult = it }
+        val oldThread = h.startNextTask()
+        awaitLatch(oldEntered)
+
+        h.orchestrator.invalidate(FILE)
+        assertEquals(1, h.orchestrator.trackedGenerationCount())
+        h.orchestrator.invalidate(FILE)
+        assertEquals(1, h.orchestrator.trackedGenerationCount())
+
+        var newResult: String? = "unset"
+        h.orchestrator.request(FILE, 96) { newResult = it }
+        h.runNextTask()
+        assertEquals("new-bitmap", newResult)
+        assertEquals("new-bitmap", h.orchestrator.cachedReady(FILE))
+        // Old operation is still outstanding, so its file generation entry stays.
+        assertEquals(1, h.orchestrator.trackedGenerationCount())
+
+        releaseOld.countDown()
+        joinThread(oldThread)
+        assertNull(oldResult)
+        assertEquals(listOf("old-bitmap"), h.recycled)
+        assertEquals("new-bitmap", h.orchestrator.cachedReady(FILE))
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.READY,
+            h.orchestrator.state(FILE)
+        )
+        // No outstanding operation remains; generation entry is pruned.
+        assertEquals(0, h.orchestrator.trackedGenerationCount())
+    }
+
+    // E. Resource lifecycle
+    @Test
+    fun acceptedCachedBitmapsAreNotReleasedByInvalidationOrCacheEviction() {
+        val h = Harness(cacheCapacity = 1)
+        h.decode = { name, _ -> "bitmap-$name" }
+        var first: String? = null
+        h.orchestrator.request(FILE, 96) { first = it }
+        h.runNextTask()
+        assertEquals("bitmap-$FILE", first)
+        assertEquals(1, h.orchestrator.cachedEntryCount())
+        assertTrue(h.recycled.isEmpty())
+
+        // Capacity 1 evicts FILE when OTHER is cached; neither is recycled.
+        var second: String? = null
+        h.orchestrator.request(OTHER, 96) { second = it }
+        h.runNextTask()
+        assertEquals("bitmap-$OTHER", second)
+        assertEquals(1, h.orchestrator.cachedEntryCount())
+        assertEquals("bitmap-$OTHER", h.orchestrator.cachedReady(OTHER))
+        assertTrue("accepted cached bitmaps must not be recycled on eviction", h.recycled.isEmpty())
+
+        h.orchestrator.invalidate(OTHER)
+        assertNull(h.orchestrator.cachedReady(OTHER))
+        assertEquals(0, h.orchestrator.cachedEntryCount())
+        assertTrue("invalidated cached bitmap must not be recycled while still referenced", h.recycled.isEmpty())
+    }
+
     companion object {
         private const val FILE = "mozera_sample.png"
+        private const val OTHER = "mozera_other.png"
     }
 }
