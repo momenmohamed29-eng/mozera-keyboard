@@ -1,27 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   MOZERA data extraction rules (Android 12+ / API 31+).
-  Cloud backup and device-to-device transfer keep only non-sensitive settings.
-  Clipboard, snippets, images, personal lexicon and learned word pairs are
-  never transferred automatically. See docs/engineering/BACKUP_POLICY.md.
+  EXPLICIT ALLOWLIST: cloud backup and device-to-device transfer include only
+  liquid_glass_prefs.xml (keyboard settings). No other preference, file,
+  database or external data is transferred. See docs/engineering/BACKUP_POLICY.md.
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <exclude domain="sharedpref" path="mozera_smart_clipboard.xml" />
-        <exclude domain="sharedpref" path="mozera_saved_snippets.xml" />
-        <exclude domain="sharedpref" path="mozera_personal_lexicon.xml" />
-        <exclude domain="sharedpref" path="mozera_next_words.xml" />
-        <exclude domain="file" path="clipboard-images" />
-        <exclude domain="database" path="." />
-        <exclude domain="external" path="." />
+        <include domain="sharedpref" path="liquid_glass_prefs.xml" />
     </cloud-backup>
     <device-transfer>
-        <exclude domain="sharedpref" path="mozera_smart_clipboard.xml" />
-        <exclude domain="sharedpref" path="mozera_saved_snippets.xml" />
-        <exclude domain="sharedpref" path="mozera_personal_lexicon.xml" />
-        <exclude domain="sharedpref" path="mozera_next_words.xml" />
-        <exclude domain="file" path="clipboard-images" />
-        <exclude domain="database" path="." />
-        <exclude domain="external" path="." />
+        <include domain="sharedpref" path="liquid_glass_prefs.xml" />
     </device-transfer>
 </data-extraction-rules>

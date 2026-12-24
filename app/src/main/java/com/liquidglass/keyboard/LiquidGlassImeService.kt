@@ -245,6 +245,10 @@ class LiquidGlassImeService : InputMethodService() {
     internal var clipboardChipImageName: String? = null
     /** Chip shown in the current strip; survives async word-suggestion updates. */
     internal var pendingClipboardChip: KeyboardSuggestion? = null
+    /** Real thumbnail for the image clipboard chip (decoded off main thread). */
+    internal var clipboardChipThumbnail: android.graphics.Bitmap? = null
+    private var clipboardChipThumbnailName: String? = null
+    private var clipboardChipThumbnailRequested: String? = null
     /** Explicit X dismiss control rendered beside the clipboard chip. */
     internal var clipboardDismissView: TextView? = null
     private val IMAGE_CHIP_TEXT = ClipboardSuggestionPolicy.IMAGE_CHIP_TEXT
@@ -1107,8 +1111,12 @@ class LiquidGlassImeService : InputMethodService() {
         val before = if (isSensitive) null else if (translationEditor != null) {
             translationEditor.text?.toString()
         } else currentInputConnection?.getTextBeforeCursor(100, 0)?.toString()
-        if (isSensitive || !KeyboardPrefs.isShowSuggestionsEnabled(this) || before.isNullOrBlank()) {
+        // Sensitive fields, disabled suggestions and unreadable editor state
+        // hide everything, including the clipboard chip. A BLANK field is
+        // NOT hidden: copied text/image paste is most useful there.
+        if (isSensitive || !KeyboardPrefs.isShowSuggestionsEnabled(this) || before == null) {
             pendingClipboardChip = null
+            clipboardChipThumbnail = null
             renderSuggestions(emptyList())
             return
         }
@@ -1117,7 +1125,15 @@ class LiquidGlassImeService : InputMethodService() {
             isClipboardPanelVisible
         ) {
             pendingClipboardChip = null
+            clipboardChipThumbnail = null
             renderSuggestions(emptyList())
+            return
+        }
+        // Empty field (review fix 2): show the clipboard chip alone. Word
+        // suggestions need text, so no background work is scheduled.
+        if (before.isEmpty()) {
+            pendingClipboardChip = currentClipboardSuggestion("")
+            renderSuggestions(composeStrip(emptyList()))
             return
         }
 
@@ -1250,8 +1266,12 @@ class LiquidGlassImeService : InputMethodService() {
             ) return null
             val file = File(File(filesDir, "clipboard-images"), imageName)
             if (!file.exists()) return null
+            ensureClipboardChipThumbnail(imageName, file)
+            val hasThumb = clipboardChipThumbnail?.let {
+                clipboardChipThumbnailName == imageName && !it.isRecycled
+            } == true
             return KeyboardSuggestion(
-                text = IMAGE_CHIP_TEXT,
+                text = ClipboardSuggestionPolicy.imageChipLabel(hasThumb),
                 replaceLength = 0,
                 clipboardKey = key,
                 clipboardImageName = imageName
@@ -1286,7 +1306,12 @@ class LiquidGlassImeService : InputMethodService() {
         val updated = ClipboardSuggestionPolicy.addConsumed(consumedClipboardKeys(), key)
         prefs.edit().putStringSet(CONSUMED_CHIP_KEYS, updated).apply()
         clipboardChipActive = false
-        if (pendingClipboardChip?.clipboardKey == key) pendingClipboardChip = null
+        if (pendingClipboardChip?.clipboardKey == key) {
+            pendingClipboardChip = null
+            clipboardChipThumbnail = null
+            clipboardChipThumbnailName = null
+            clipboardChipThumbnailRequested = null
+        }
     }
 
     /** Explicit X on the clipboard chip: hide it now and never re-offer it. */
@@ -1305,6 +1330,36 @@ class LiquidGlassImeService : InputMethodService() {
         updateSmartSuggestions()
     }
 
+    /**
+     * Loads the clipboard image thumbnail into the strip chip without ever
+     * decoding on the main thread (review fix 3). Uses the shared LRU cache
+     * filled by the clipboard panel as well.
+     */
+    private fun ensureClipboardChipThumbnail(imageName: String, file: File) {
+        val cached = clipboardThumbnailCache.get(imageName)
+        if (cached != null && !cached.isRecycled) {
+            clipboardChipThumbnail = cached
+            clipboardChipThumbnailName = imageName
+            return
+        }
+        if (clipboardChipThumbnailRequested == imageName) return
+        clipboardChipThumbnailRequested = imageName
+        val side = dp(56)
+        imageExecutor.execute {
+            val bm = runCatching {
+                decodeSampledBitmapForDisplay(file.absolutePath, side, side)
+            }.getOrNull()
+            if (bm != null) clipboardThumbnailCache.put(imageName, bm)
+            handler.post {
+                if (bm != null && clipboardChipImageName == imageName) {
+                    clipboardChipThumbnail = bm
+                    clipboardChipThumbnailName = imageName
+                    updateSmartSuggestions()
+                }
+            }
+        }
+    }
+
     /** Final strip = clipboard chip first + current suggestions, bounded by slots. */
     private fun composeStrip(suggestions: List<KeyboardSuggestion>): List<KeyboardSuggestion> =
         ClipboardSuggestionPolicy.mergeIntoStrip(
@@ -1313,15 +1368,29 @@ class LiquidGlassImeService : InputMethodService() {
             suggestionViews.size.coerceAtLeast(1)
         )
 
-    /** Confirms that the pasted clipboard text really reached the editor. */
-    private fun verifyClipboardPaste(connection: InputConnection, pasted: String): Boolean {
-        if (pasted.isEmpty()) return true
-        val tail = runCatching {
-            connection.getTextBeforeCursor(minOf(600, pasted.length + 64), 0)?.toString().orEmpty()
-        }.getOrDefault("")
-        if (tail.isEmpty()) return false
-        val probe = pasted.takeLast(minOf(24, pasted.length))
-        return tail.endsWith(probe) || tail.contains(probe)
+    /**
+     * Cursor-anchored paste verification (review fix 4): compares the text
+     * before the cursor with the exact expected post-paste state. No
+     * `contains` search; editors that cannot expose surrounding text are
+     * reported UNVERIFIABLE by the pure policy.
+     */
+    private fun verifyClipboardPaste(
+        connection: InputConnection,
+        beforeCursor: String,
+        plan: SuggestionCommitPlan
+    ): Boolean {
+        val expected = ClipboardPasteVerificationPolicy.expectedBeforeCursor(
+            beforeCursor = beforeCursor,
+            deleteBeforeCursor = plan.deleteBeforeCursor,
+            insertedText = plan.textToCommit,
+            appendSpace = plan.appendSpace
+        )
+        val suffix = ClipboardPasteVerificationPolicy.expectedSuffix(expected)
+        val observed = runCatching {
+            connection.getTextBeforeCursor(suffix.length + 16, 0)?.toString()
+        }.getOrNull()
+        val result = ClipboardPasteVerificationPolicy.evaluate(suffix, observed)
+        return ClipboardPasteVerificationPolicy.countsAsPasted(result)
     }
 
     private fun renderSuggestions(suggestions: List<KeyboardSuggestion>) {
@@ -1338,7 +1407,32 @@ class LiquidGlassImeService : InputMethodService() {
             .let { if (it >= 0) it else if (suggestions.isNotEmpty()) 0 else -1 }
         suggestionViews.forEachIndexed { index, chip ->
             val suggestion = suggestions.getOrNull(index)
-            chip.text = suggestion?.text.orEmpty()
+            val imageName = suggestion?.clipboardImageName
+            val thumb = if (imageName != null) {
+                clipboardChipThumbnail?.takeIf {
+                    clipboardChipThumbnailName == imageName && !it.isRecycled
+                }
+            } else null
+            chip.text = if (imageName != null) {
+                ClipboardSuggestionPolicy.imageChipLabel(thumb != null)
+            } else suggestion?.text.orEmpty()
+            // Real thumbnail inside the suggestion chip (review fix 3); the
+            // bitmap is decoded on imageExecutor, never on the main thread.
+            if (imageName != null && thumb != null) {
+                runCatching {
+                    val side = dp(28)
+                    val rounded = androidx.core.graphics.drawable.RoundedBitmapDrawableFactory
+                        .create(resources, thumb)
+                        .apply {
+                            isCircular = true
+                            setBounds(0, 0, side, side)
+                        }
+                    chip.setCompoundDrawables(rounded, null, null, null)
+                    chip.compoundDrawablePadding = dp(5)
+                }.onFailure { chip.setCompoundDrawables(null, null, null, null) }
+            } else {
+                chip.setCompoundDrawables(null, null, null, null)
+            }
             chip.visibility = if (suggestion == null) View.GONE else View.VISIBLE
             if (index == mainIndex) {
                 chip.typeface = android.graphics.Typeface.DEFAULT_BOLD
@@ -1432,7 +1526,7 @@ class LiquidGlassImeService : InputMethodService() {
                     }.getOrDefault(false)
                     if (isClipboardChip) {
                         // Lifecycle: consume ONLY after the paste is verified.
-                        val pasted = committed && verifyClipboardPaste(connection, plan.textToCommit)
+                        val pasted = committed && verifyClipboardPaste(connection, before, plan)
                         if (pasted) {
                             selected.clipboardKey?.let { markClipboardSuggestionConsumed(it) }
                             updateSmartSuggestions()

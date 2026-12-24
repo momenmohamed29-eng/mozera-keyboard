@@ -15,6 +15,10 @@ object ClipboardSuggestionPolicy {
     const val PREVIEW_MAX_CHARS = 22
     const val IMAGE_CHIP_TEXT = "صورة من الحافظة"
 
+    /** Label shown beside the image thumbnail (or alone until it decodes). */
+    fun imageChipLabel(hasThumbnail: Boolean): String =
+        if (hasThumbnail) "صورة" else IMAGE_CHIP_TEXT
+
     fun textKey(text: String): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
             .digest(text.toByteArray(Charsets.UTF_8))

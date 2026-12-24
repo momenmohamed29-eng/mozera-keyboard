@@ -17,10 +17,10 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
-    <!-- Selective backup: only non-sensitive settings may leave the device.
-         Clipboard, snippets, images, personal lexicon and learned word pairs
-         are excluded in @xml/backup_rules and @xml/data_extraction_rules.
-         See docs/engineering/BACKUP_POLICY.md. -->
+    <!-- Explicit backup ALLOWLIST: @xml/backup_rules (API 26-30) and
+         @xml/data_extraction_rules (API 31+) include only
+         liquid_glass_prefs.xml. Clipboard, snippets, images, personal lexicon
+         and learned word pairs are never copied. See docs/engineering/BACKUP_POLICY.md. -->
     <application
         android:allowBackup="true"
         android:fullBackupContent="@xml/backup_rules"

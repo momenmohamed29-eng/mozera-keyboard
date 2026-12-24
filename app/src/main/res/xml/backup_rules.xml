@@ -1,17 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  MOZERA Android Auto Backup rules (API 23-30, app targetSdk 34).
-  Only non-sensitive settings (liquid_glass_prefs.xml) may be backed up.
-  Clipboard history, saved snippets, clipboard images, the personal lexicon
-  and learned word pairs are private user text and are excluded.
-  See docs/engineering/BACKUP_POLICY.md.
+  MOZERA Android Auto Backup rules (API 26-30; targetSdk 34 uses
+  data_extraction_rules.xml on API 31+).
+  EXPLICIT ALLOWLIST: only liquid_glass_prefs.xml (keyboard settings) is
+  included. Auto Backup includes nothing else; clipboard history, snippets,
+  clipboard images, the personal lexicon and learned word pairs are never
+  copied. See docs/engineering/BACKUP_POLICY.md.
 -->
 <full-backup-content>
-    <exclude domain="sharedpref" path="mozera_smart_clipboard.xml" />
-    <exclude domain="sharedpref" path="mozera_saved_snippets.xml" />
-    <exclude domain="sharedpref" path="mozera_personal_lexicon.xml" />
-    <exclude domain="sharedpref" path="mozera_next_words.xml" />
-    <exclude domain="file" path="clipboard-images" />
-    <exclude domain="database" path="." />
-    <exclude domain="external" path="." />
+    <include domain="sharedpref" path="liquid_glass_prefs.xml" />
 </full-backup-content>

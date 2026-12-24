@@ -125,6 +125,29 @@ class ClipboardSuggestionPolicyTest {
     }
 
     @Test
+    fun imageChipLabelReflectsThumbnailAvailability() {
+        assertEquals("صورة", ClipboardSuggestionPolicy.imageChipLabel(hasThumbnail = true))
+        assertEquals(ClipboardSuggestionPolicy.IMAGE_CHIP_TEXT, ClipboardSuggestionPolicy.imageChipLabel(hasThumbnail = false))
+    }
+
+    @Test
+    fun emptyFieldStillAcceptsClipboardTextChipWithPreviewAndPayload() {
+        val payload = "secret copied line\nsecond line that is long for preview"
+        val chip = KeyboardSuggestion(
+            text = ClipboardSuggestionPolicy.previewText(payload),
+            replaceLength = 0,
+            clipboardKey = ClipboardSuggestionPolicy.textKey(payload),
+            clipboardPayload = payload
+        )
+        val strip = ClipboardSuggestionPolicy.mergeIntoStrip(chip, emptyList(), limit = 4)
+        assertEquals(1, strip.size)
+        assertTrue(strip[0].isClipboard())
+        assertEquals(payload, strip[0].clipboardPayload)
+        assertFalse(strip[0].text.contains('\n'))
+        assertTrue(strip[0].text.length < payload.length)
+    }
+
+    @Test
     fun wordSuggestionsAreNotMarkedAsClipboard() {
         assertFalse(word("hello").isClipboard())
         assertTrue(

@@ -1,49 +1,57 @@
-# MOZERA Backup Policy (review note 4)
+# MOZERA Backup Policy (review note 4 + allowlist fix)
 
 ## Decision
 
-`android:allowBackup="true"` is kept, with **explicit exclusions** through
-`res/xml/backup_rules.xml` (Auto Backup, API 23–30) and
-`res/xml/data_extraction_rules.xml` (cloud backup + device transfer, API 31+).
+`android:allowBackup="true"` is kept, and the backup rules are an **explicit
+allowlist**:
 
-The blanket `allowBackup="false"` from v29 is replaced by this selective policy.
+- `res/xml/backup_rules.xml` — Auto Backup for API 23–30 (`fullBackupContent`).
+- `res/xml/data_extraction_rules.xml` — cloud backup and device transfer for
+  API 31+ (`dataExtractionRules`).
 
-## What is backed up
+Both files contain only `<include domain="sharedpref" path="liquid_glass_prefs.xml" />`.
+No `<exclude>` entries are needed: in Android's backup schema, once at least
+one `<include>` is declared, only included resources are eligible for backup.
+Everything else is excluded by default, including future files added later.
+
+## Android version compatibility
+
+| Android version | Rule file used | Result |
+|---|---|---|
+| API 26–30 (minSdk 26) | `backup_rules.xml` (`fullBackupContent`) | only `liquid_glass_prefs.xml` backed up |
+| API 31+ (targetSdk 34) | `data_extraction_rules.xml` (`dataExtractionRules`) | cloud backup + device transfer: only `liquid_glass_prefs.xml` |
+| API 31+ when `dataExtractionRules` present | `fullBackupContent` ignored by the system | no duplicate/conflicting rule |
+
+`allowBackup="true"` is required for Android Key Value Backup / device
+transfer to run at all. Auto Backup only runs when the user enables Android
+backup on the device.
+
+## What is allowed
 
 | Storage | Content | Backup? |
 |---|---|---|
-| `sharedpref/liquid_glass_prefs.xml` | Keyboard settings (language, layout, sound/haptics, theme, toggles) | Yes |
-| `sharedpref/mozera_smart_clipboard.xml` | Clipboard text history, image index, consumed-chip keys | **No** |
-| `sharedpref/mozera_saved_snippets.xml` | Saved snippets, folders, folder assignments | **No** |
-| `sharedpref/mozera_personal_lexicon.xml` | Personal words, names, emails, phones (AES-GCM) | **No** |
-| `sharedpref/mozera_next_words.xml` | Learned bigram word pairs | **No** |
-| `files/clipboard-images/` | Imported clipboard images/screenshots | **No** |
-| databases, external storage | none used | **No** |
-
-## Why not the whole app off, and why not everything on
-
-- Clipboard text, snippets, imported images and learned vocabulary are private
-  user text. They must not silently go to Google cloud backup.
-- The personal lexicon is encrypted with an AndroidKeyStore key that never
-  leaves the device. A restored ciphertext could not be decrypted anyway, so
-  backing it up has no value and only copies sensitive bytes.
-- Settings alone are harmless and useful to restore on a new phone, so a
-  blanket `allowBackup="false"` throws away a legitimate benefit.
+| `sharedpref/liquid_glass_prefs.xml` | Keyboard settings (language, layout, sound/haptics, theme, toggles) | **Yes (only this)** |
+| `sharedpref/mozera_smart_clipboard.xml` | Clipboard text history, image index, consumed-chip keys | No |
+| `sharedpref/mozera_saved_snippets.xml` | Saved snippets, folders, folder assignments | No |
+| `sharedpref/mozera_personal_lexicon.xml` | Personal words, names, emails, phones (AES-GCM) | No |
+| `sharedpref/mozera_next_words.xml` | Learned bigram word pairs | No |
+| `files/clipboard-images/` | Imported clipboard images/screenshots | No |
+| databases, external storage, any future file | — | No (not in allowlist) |
 
 ## Side effects (accepted for now)
 
-1. A new phone gets keyboard settings back, but **clipboard history, snippets,
-   images, personal words and learned word pairs start empty**.
-2. Device-to-device transfer also excludes the same private data, by design.
-3. Users cannot currently export/import their personal dictionary. The approved
-   SYN-01 requirement (explicit user-controlled local backup/restore) is still
-   open and will provide an explicit, user-initiated export for the excluded
-   categories. It is not part of this review fix.
-4. Auto Backup runs only when the user enables Android backup for the device;
-   when disabled, nothing is backed up regardless of these rules.
+1. A new phone gets keyboard settings back, but clipboard history, snippets,
+   images, personal words and learned word pairs start empty.
+2. Device-to-device transfer uses the same allowlist.
+3. Local export/import for the excluded categories is still the open SYN-01
+   requirement; it will be a separate explicit user action.
+4. The personal lexicon is encrypted with a non-exportable AndroidKeyStore
+   key, so backing it up would be useless as well as sensitive.
 
 ## Verification
 
-- Rules compiled as part of `lintDebug` / `assembleDebug`.
-- NOT VERIFIED ON DEVICE: inspect with `adb shell bmgr backupnow` requires a
-  real device; not executed in this environment.
+- JVM test `BackupRulesAllowlistTest` parses both XML rule files and
+  `AndroidManifest.xml` to assert the allowlist contains exactly
+  `liquid_glass_prefs.xml` for sharedpref, no excludes/wildcards, and that the
+  manifest wires both rule files.
+- NOT VERIFIED ON DEVICE: real `adb shell bmgr backupnow` requires a device.

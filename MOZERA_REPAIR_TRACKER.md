@@ -153,3 +153,23 @@ The English layout is untouched (not mirrored). Tests: full suite green.
   settings back up; clipboard, snippets, images, lexicon and learned word
   pairs are excluded. Documented in `docs/engineering/BACKUP_POLICY.md`.
 - Tests: 169/169 JVM green (new `ClipboardSuggestionPolicyTest`). NOT VERIFIED ON DEVICE.
+
+### 2026-12-24 — v29 second review fixes: backup allowlist, empty-field clipboard chip, image thumbnail chip, cursor-anchored paste verification — JVM tests; device pending
+
+- Backup: `backup_rules.xml` and `data_extraction_rules.xml` now use explicit
+  `<include>` allowlist (`liquid_glass_prefs.xml` only, sharedpref). No
+  excludes/wildcards; future files excluded by default. Compatibility:
+  Auto Backup API 26–30, data-extraction-rules API 31+. Verified by
+  `BackupRulesAllowlistTest` (parses XML + manifest). Docs:
+  `docs/engineering/BACKUP_POLICY.md`.
+- Empty field: `updateSmartSuggestionsNow()` shows the clipboard chip alone
+  when `before` is empty; sensitive fields, disabled suggestions and hidden
+  panels still hide everything.
+- Image chip: real thumbnail decoded on `imageExecutor`, cached in
+  `clipboardThumbnailCache`, drawn as a circular 28dp compound drawable with
+  label «صورة»; placeholder label until the bitmap arrives.
+- Paste verification: `ClipboardPasteVerificationPolicy` compares the exact
+  expected text-before-cursor (cursor-anchored); no `contains` check. Editors
+  that expose no surrounding text are UNVERIFIABLE (counted as pasted only
+  when commit did not throw).
+- Tests: 184/184 JVM green. NOT VERIFIED ON DEVICE.
