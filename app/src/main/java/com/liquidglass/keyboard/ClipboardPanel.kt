@@ -58,23 +58,60 @@ import java.io.FileOutputStream
         showToolbarMessage("تم حفظ النص في الحافظة الذكية")
     }
 
+    internal fun LiquidGlassImeService.ensurePrimaryClipCacheLoaded() {
+        if (clipboardPrimaryClipCache != null) return
+        if (clipboardPrimaryClipLoading) return
+        clipboardPrimaryClipLoading = true
+        val req = ++clipboardPrimaryClipRequestId
+        val service = this
+        clipboardExecutor.execute {
+            val text = runCatching {
+                if (clipboardManager.hasPrimaryClip()) {
+                    clipboardManager.primaryClip?.getItemAt(0)
+                        ?.coerceToText(service)?.toString().orEmpty()
+                } else ""
+            }.getOrDefault("")
+            handler.post {
+                if (req != clipboardPrimaryClipRequestId) {
+                    clipboardPrimaryClipLoading = false
+                    return@post
+                }
+                clipboardPrimaryClipCache = text
+                clipboardPrimaryClipLoading = false
+                if (isClipboardPanelVisible && isInputViewShown) {
+                    setInputView(onCreateInputView())
+                }
+            }
+        }
+    }
+
     internal fun LiquidGlassImeService.readClipboardEntries(
         prefs: android.content.SharedPreferences
     ): List<ClipboardEntry> {
         clipboardEntriesCache?.let { return it }
         // Never decode SharedPreferences/Base64 on the IME main thread.
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            val loadId = ++clipboardEntriesLoadRequestId
             clipboardExecutor.execute {
                 runCatching {
-                    val decoded = decodeClipboardEntriesFromPrefs(prefs)
-                    clipboardEntriesCache = decoded
+                    // Do not overwrite a cache populated by a newer capture.
+                    if (ClipboardCacheGuardPolicy.shouldWriteCacheOnLoad(clipboardEntriesCache)) {
+                        val decoded = decodeClipboardEntriesFromPrefs(prefs)
+                        clipboardEntriesCache = decoded
+                    }
+                }
+                handler.post {
+                    if (loadId != clipboardEntriesLoadRequestId) return@post
+                    if (isClipboardPanelVisible && isInputViewShown) {
+                        setInputView(onCreateInputView())
+                    }
                 }
             }
             return emptyList()
         }
         val decoded = decodeClipboardEntriesFromPrefs(prefs)
-        clipboardEntriesCache = decoded
-        return decoded
+        if (clipboardEntriesCache == null) clipboardEntriesCache = decoded
+        return clipboardEntriesCache ?: decoded
     }
 
     internal fun LiquidGlassImeService.decodeClipboardEntriesFromPrefs(
@@ -134,6 +171,8 @@ import java.io.FileOutputStream
             }
 
             val captureContext = this
+            // Drop stale captures (keyboard closed/reopened) before mutating cache.
+            if (requestId != clipboardCaptureRequestId) return@execute
             val captured = (0 until clip.itemCount.coerceAtMost(8)).mapNotNull { index ->
                 runCatching {
                     clip.getItemAt(index).coerceToText(captureContext)?.toString()
@@ -152,7 +191,10 @@ import java.io.FileOutputStream
             prefs.edit()
                 .putString("text_history_v3", ClipboardHistoryCodec.encodeEntries(updated))
                 .apply()
+            if (requestId != clipboardCaptureRequestId) return@execute
+            clipboardCacheWriteToken = requestId
             clipboardEntriesCache = updated
+            clipboardPrimaryClipCache = captured.firstOrNull().orEmpty()
             clipboardTextKeyCache[updated.first().text] = ClipboardSuggestionPolicy.textKey(updated.first().text)
             handler.post {
                 if (requestId != clipboardCaptureRequestId) return@post
@@ -250,9 +292,10 @@ import java.io.FileOutputStream
                 showToolbarMessage("اضغط مرة أخرى لتأكيد مسح النسخ الحديثة.")
                 setInputView(onCreateInputView())
             } else {
+                clipboardCaptureRequestId += 1
                 val historyPrefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
                 historyPrefs.edit().putString("text_history_v3", "").putString("text_history_v2", "").apply()
-                         clipboardEntriesCache = emptyList()
+                clipboardEntriesCache = emptyList()
                 clipboardClearArmed = false
                 showToolbarMessage("تم مسح النسخ الحديثة. المحفوظة كما هي.")
                 setInputView(onCreateInputView())
@@ -405,10 +448,12 @@ import java.io.FileOutputStream
 
         // ---------- الأحدث: only the fresh stuff, card style ----------
         panel.addView(sectionLabel(if (query.isEmpty()) "الأحدث" else "نتائج البحث"))
-        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val currentClip = if (clipboard.hasPrimaryClip()) {
-            clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-        } else ""
+        // Never read ClipboardManager / coerceToText on the main thread while
+        // building the panel. Use the cached primary-clip text (populated by
+        // captureClipboardTextHistory on a background lane); trigger a
+        // background load + rebuild when it is not ready yet.
+        ensurePrimaryClipCacheLoaded()
+        val currentClip = clipboardPrimaryClipCache.orEmpty()
         val historyAllEntries = readClipboardEntries(historyPrefs)
         val nowMs = System.currentTimeMillis()
         fun timeLabel(copiedAtMs: Long): TextView = TextView(this).apply {
@@ -492,6 +537,7 @@ import java.io.FileOutputStream
                 setInputView(onCreateInputView())
             }), LinearLayout.LayoutParams(dp(32), dp(32)))
             actions.addView(iconBtn(R.drawable.ic_clip_delete, "إزالة من النسخ الحديثة", onClick =  {
+                clipboardCaptureRequestId += 1
                 val keptEntries = historyAllEntries.filterNot { it.text == entry }
                 val kept = keptEntries.map { it.text }
                 historyPrefs.edit()
@@ -647,17 +693,17 @@ import java.io.FileOutputStream
                 orientation = LinearLayout.HORIZONTAL
             }
             importRow.addView(mini("＋ استيراد من الحافظة", onClick =  {
-                val clipUri = (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                    .primaryClip?.getItemAt(0)?.uri
-                if (clipUri == null) showToolbarMessage("انسخ صورة أولاً، أو اختر صورة من الجهاز.")
-                else {
-                    imageExecutor.execute {
-                        val saved = runCatching {
-                            saveClipboardImage(clipUri, forceImport = true)
-                        }.getOrDefault(false)
-                        if (saved) handler.post {
-                            if (isClipboardPanelVisible) setInputView(onCreateInputView())
-                        }
+                imageExecutor.execute {
+                    val clipUri = runCatching { clipboardManager.primaryClip?.getItemAt(0)?.uri }.getOrNull()
+                    if (clipUri == null) {
+                        handler.post { showToolbarMessage("انسخ صورة أولاً، أو اختر صورة من الجهاز.") }
+                        return@execute
+                    }
+                    val saved = runCatching {
+                        saveClipboardImage(clipUri, forceImport = true)
+                    }.getOrDefault(false)
+                    if (saved) handler.post {
+                        if (isClipboardPanelVisible) setInputView(onCreateInputView())
                     }
                 }
             }), LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(3) })

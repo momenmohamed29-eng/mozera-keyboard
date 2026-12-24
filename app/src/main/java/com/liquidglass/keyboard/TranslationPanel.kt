@@ -498,16 +498,25 @@ import java.util.Locale
                     val selected = editor.text.substring(minOf(start, end), maxOf(start, end))
                     clipboardManager.setPrimaryClip(ClipData.newPlainText("MOZERA", selected))
                     if (action == "cut") editor.text?.delete(minOf(start, end), maxOf(start, end))
+                    translationDraft = editor.text?.toString().orEmpty()
                     showToolbarMessage(if (action == "cut") "تم القص" else "تم النسخ")
                 }
                 "paste" -> {
-                    val clip = clipboardManager.primaryClip?.getItemAt(0)
-                        ?.coerceToText(this)?.toString().orEmpty()
-                    if (clip.isBlank()) showToolbarMessage("الحافظة فارغة.")
-                    else editor.text?.replace(minOf(start, end), maxOf(start, end), clip)
+                    val service = this
+                    clipboardExecutor.execute {
+                        val clip = runCatching {
+                            clipboardManager.primaryClip?.getItemAt(0)
+                                ?.coerceToText(service)?.toString().orEmpty()
+                        }.getOrDefault("")
+                        handler.post {
+                            if (clip.isBlank()) showToolbarMessage("الحافظة فارغة.")
+                            else editor.text?.replace(minOf(start, end), maxOf(start, end), clip)
+                            translationDraft = editor.text?.toString().orEmpty()
+                        }
+                    }
+                    return
                 }
             }
-            translationDraft = editor.text?.toString().orEmpty()
             return
         }
         val connection = currentInputConnection ?: return
@@ -523,10 +532,17 @@ import java.util.Locale
                 showToolbarMessage(if (action == "cut") "تم القص" else "تم النسخ")
             }
             "paste" -> {
-                val clip = clipboardManager.primaryClip?.getItemAt(0)
-                    ?.coerceToText(this)?.toString().orEmpty()
-                if (clip.isBlank()) showToolbarMessage("الحافظة فارغة.")
-                else connection.commitText(clip, 1)
+                val service = this
+                clipboardExecutor.execute {
+                    val clip = runCatching {
+                        clipboardManager.primaryClip?.getItemAt(0)
+                            ?.coerceToText(service)?.toString().orEmpty()
+                    }.getOrDefault("")
+                    handler.post {
+                        if (clip.isBlank()) showToolbarMessage("الحافظة فارغة.")
+                        else currentInputConnection?.commitText(clip, 1)
+                    }
+                }
             }
         }
     }

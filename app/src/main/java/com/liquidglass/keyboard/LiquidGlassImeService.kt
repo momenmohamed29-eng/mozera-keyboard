@@ -82,9 +82,17 @@ class LiquidGlassImeService : InputMethodService() {
     internal val clipboardExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "MOZERA-Clipboard").apply { isDaemon = true }
     }
-    internal var clipboardCaptureRequestId = 0
+    @Volatile internal var clipboardCaptureRequestId = 0
     /** In-memory clipboard history so typing never Base64-decodes prefs on main. */
     @Volatile internal var clipboardEntriesCache: List<ClipboardEntry>? = null
+    /** Monotonic token for the most recent clipboard cache write (guards stale overwrites). */
+    @Volatile internal var clipboardCacheWriteToken = 0
+    /** Monotonic token for in-flight background decode of clipboard history. */
+    @Volatile internal var clipboardEntriesLoadRequestId = 0
+    /** Cached primary-clip text so the panel never reads ClipboardManager on the main thread. */
+    @Volatile internal var clipboardPrimaryClipCache: String? = null
+    @Volatile internal var clipboardPrimaryClipRequestId = 0
+    @Volatile internal var clipboardPrimaryClipLoading = false
     /** Cached SHA-256 clipboard chip keys (hashing a huge prompt is not a key-path cost). */
     internal val clipboardTextKeyCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val layoutChangeReceiver = object : BroadcastReceiver() {
@@ -1195,7 +1203,14 @@ class LiquidGlassImeService : InputMethodService() {
         val appContext = applicationContext
         correctionExecutor.execute {
             runCatching {
-                if (!KeyboardDictionary.isReady(isArabic)) return@runCatching
+                // Do NOT cache when the dictionary is not ready yet: otherwise a
+                // transient not-ready state would permanently disable autocorrect
+                // for this word. Leave the key uncached so a later prefetch
+                // (after warmup) can compute it.
+                if (!AutocorrectCommitPolicy.shouldCachePrefetch(KeyboardDictionary.isReady(isArabic))) {
+                    correctionPrefetchInFlight.remove(key)
+                    return@runCatching
+                }
                 val learned = PersonalLexiconStore.wordCandidatesNear(appContext, word)
                 val corrected = KeyboardDictionary.correctCached(word, isArabic, learned).orEmpty()
                 if (correctionPrefetch.size > 512) correctionPrefetch.clear()
@@ -1873,6 +1888,9 @@ class LiquidGlassImeService : InputMethodService() {
                 ) ArabicHamzaNormalizer.normalizeWord(typed) else typed
                 if (hamza != typed) {
                     activeWordBuffer.setLength(0)
+                    // Non-atomic: delete then commit. Never claim atomicity.
+                    // If the commit fails, restore the original typed word +
+                    // boundary so no text is lost (prefer original over risk).
                     val deleted = runCatching {
                         connection.deleteSurroundingText(typed.length, 0)
                     }.getOrDefault(false)
@@ -1882,8 +1900,11 @@ class LiquidGlassImeService : InputMethodService() {
                         }.getOrDefault(false)
                         if (committed) {
                             correctionHistory.record(CorrectionEdit(typed, hamza, value))
+                        } else {
+                            runCatching { connection.commitText(typed + value, 1) }
                         }
                     } else {
+                        // Delete refused: keep the original word, append boundary.
                         connection.commitText(value, 1)
                     }
                     return
@@ -1899,7 +1920,12 @@ class LiquidGlassImeService : InputMethodService() {
                         // original typed word afterwards. A failed commit never
                         // leaves the deleted word missing: the original word is
                         // restored together with the boundary.
-                        if (cached.isNotEmpty() && cached != typed) {
+                        // Guard: re-read the word at the cursor; if the user has
+                        // already moved on (word changed), do NOT touch text —
+                        // only commit the boundary. Non-atomic delete+commit.
+                        val currentBefore = connection.getTextBeforeCursor(typed.length + 4, 0)?.toString().orEmpty()
+                        val wordStillMatches = currentBefore.endsWith(typed)
+                        if (AutocorrectCommitPolicy.shouldApplyCorrection(cached, typed, wordStillMatches)) {
                             correctionRequestId += 1
                             val deleted = runCatching {
                                 connection.deleteSurroundingText(typed.length, 0)
