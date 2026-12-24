@@ -106,4 +106,67 @@ class ClipboardPasteVerificationPolicyTest {
         val result = ClipboardPasteVerificationPolicy.evaluate("", "anything")
         assertEquals(PasteVerificationResult.UNVERIFIABLE, result)
     }
+
+    @Test
+    fun refusedCommitOperationFailsThePasteEvenWhenVerified() {
+        assertFalse(
+            ClipboardPasteVerificationPolicy.pasteSucceeded(
+                listOf(false), PasteVerificationResult.VERIFIED
+            )
+        )
+    }
+
+    @Test
+    fun refusedCommitCannotBeOverriddenByUnverifiableState() {
+        // Editor hides surrounding text AND commitText returned false: fail.
+        assertFalse(
+            ClipboardPasteVerificationPolicy.pasteSucceeded(
+                listOf(false), PasteVerificationResult.UNVERIFIABLE
+            )
+        )
+    }
+
+    @Test
+    fun refusedDeleteFailsEvenWhenFollowingCommitReturnedTrue() {
+        assertFalse(
+            ClipboardPasteVerificationPolicy.pasteSucceeded(
+                listOf(false, true), PasteVerificationResult.UNVERIFIABLE
+            )
+        )
+    }
+
+    @Test
+    fun successfulCommitWithUnverifiableEditorCountsAsPasted() {
+        assertTrue(
+            ClipboardPasteVerificationPolicy.pasteSucceeded(
+                listOf(true), PasteVerificationResult.UNVERIFIABLE
+            )
+        )
+    }
+
+    @Test
+    fun failedCursorVerificationRejectsSuccessfulOperations() {
+        assertFalse(
+            ClipboardPasteVerificationPolicy.pasteSucceeded(
+                listOf(true), PasteVerificationResult.FAILED
+            )
+        )
+    }
+
+    @Test
+    fun everyExecutedOperationMustReturnTrue() {
+        assertTrue(ClipboardPasteVerificationPolicy.operationsSucceeded(listOf(true, true)))
+        assertTrue(ClipboardPasteVerificationPolicy.operationsSucceeded(listOf(true)))
+        assertTrue(ClipboardPasteVerificationPolicy.operationsSucceeded(emptyList()))
+        assertFalse(ClipboardPasteVerificationPolicy.operationsSucceeded(listOf(true, false)))
+        assertFalse(ClipboardPasteVerificationPolicy.operationsSucceeded(listOf(false, true)))
+        assertFalse(ClipboardPasteVerificationPolicy.operationsSucceeded(listOf(false)))
+    }
+
+    @Test
+    fun skippedOperationsAreIgnoredButNeverHideAFailure() {
+        // null = operation not needed (for example no delete for a raw paste).
+        assertTrue(ClipboardPasteVerificationPolicy.operationsSucceeded(listOf(null, true)))
+        assertFalse(ClipboardPasteVerificationPolicy.operationsSucceeded(listOf(null, false)))
+    }
 }

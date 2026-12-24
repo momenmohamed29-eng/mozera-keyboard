@@ -1374,11 +1374,11 @@ class LiquidGlassImeService : InputMethodService() {
      * `contains` search; editors that cannot expose surrounding text are
      * reported UNVERIFIABLE by the pure policy.
      */
-    private fun verifyClipboardPaste(
+    private fun evaluateClipboardPaste(
         connection: InputConnection,
         beforeCursor: String,
         plan: SuggestionCommitPlan
-    ): Boolean {
+    ): PasteVerificationResult {
         val expected = ClipboardPasteVerificationPolicy.expectedBeforeCursor(
             beforeCursor = beforeCursor,
             deleteBeforeCursor = plan.deleteBeforeCursor,
@@ -1389,8 +1389,7 @@ class LiquidGlassImeService : InputMethodService() {
         val observed = runCatching {
             connection.getTextBeforeCursor(suffix.length + 16, 0)?.toString()
         }.getOrNull()
-        val result = ClipboardPasteVerificationPolicy.evaluate(suffix, observed)
-        return ClipboardPasteVerificationPolicy.countsAsPasted(result)
+        return ClipboardPasteVerificationPolicy.evaluate(suffix, observed)
     }
 
     private fun renderSuggestions(suggestions: List<KeyboardSuggestion>) {
@@ -1516,17 +1515,36 @@ class LiquidGlassImeService : InputMethodService() {
                         isClipboardChip = isClipboardChip
                     )
                     correctionRequestId += 1
-                    val committed = runCatching {
+                    // Every InputConnection edit returns Boolean (review fix):
+                    // record each result, stop on a `false`, and never consume
+                    // the clipboard chip when a delete/commit was refused.
+                    val operationResults = ArrayList<Boolean?>(2)
+                    val executed = runCatching {
                         if (plan.deleteBeforeCursor > 0) {
-                            connection.deleteSurroundingText(plan.deleteBeforeCursor, 0)
+                            operationResults.add(
+                                connection.deleteSurroundingText(plan.deleteBeforeCursor, 0)
+                            )
                         }
-                        if (plan.textToCommit.isNotEmpty()) connection.commitText(plan.textToCommit, 1)
-                        if (plan.appendSpace) connection.commitText(" ", 1)
+                        if (operationResults.none { it == false } && plan.textToCommit.isNotEmpty()) {
+                            operationResults.add(connection.commitText(plan.textToCommit, 1))
+                        }
+                        if (operationResults.none { it == false } && plan.appendSpace) {
+                            operationResults.add(connection.commitText(" ", 1))
+                        }
                         true
                     }.getOrDefault(false)
+                    val operationsOk = executed &&
+                        ClipboardPasteVerificationPolicy.operationsSucceeded(operationResults)
                     if (isClipboardChip) {
-                        // Lifecycle: consume ONLY after the paste is verified.
-                        val pasted = committed && verifyClipboardPaste(connection, before, plan)
+                        // Lifecycle: consume ONLY after every edit returned true
+                        // AND the cursor verification did not fail. UNVERIFIABLE
+                        // cannot override a refused edit result.
+                        val verification = if (operationsOk) {
+                            evaluateClipboardPaste(connection, before, plan)
+                        } else PasteVerificationResult.FAILED
+                        val pasted = executed && ClipboardPasteVerificationPolicy.pasteSucceeded(
+                            operationResults, verification
+                        )
                         if (pasted) {
                             selected.clipboardKey?.let { markClipboardSuggestionConsumed(it) }
                             updateSmartSuggestions()
@@ -1534,7 +1552,7 @@ class LiquidGlassImeService : InputMethodService() {
                             showToolbarMessage("تعذر لصق النص من الحافظة. جرّب مرة أخرى.")
                         }
                     }
-                    if (!isClipboardChip && plan.textToCommit.isNotEmpty()) {
+                    if (!isClipboardChip && operationsOk && plan.textToCommit.isNotEmpty()) {
                         val normalized = KeyboardTextNormalizer.normalize(plan.textToCommit)
                         if (plan.textToCommit.contains(' ')) PhraseStore.recordUsage(plan.textToCommit)
                         if (normalized.isNotEmpty()) {

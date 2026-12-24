@@ -57,4 +57,22 @@ object ClipboardPasteVerificationPolicy {
     /** Paste counts as done for VERIFIED and for editors that cannot report. */
     fun countsAsPasted(result: PasteVerificationResult): Boolean =
         result != PasteVerificationResult.FAILED
+
+    /**
+     * Each invoked InputConnection edit returns Boolean. A `false` result is a
+     * real refusal; null means the operation was not needed and is skipped.
+     * Any invoked `false` fails the whole paste.
+     */
+    fun operationsSucceeded(operationResults: List<Boolean?>): Boolean =
+        operationResults.none { it == false }
+
+    /**
+     * Final paste decision: every executed edit must return true, AND the
+     * cursor verification must not be FAILED. UNVERIFIABLE (editor hides
+     * surrounding text) can never override a `false` edit result.
+     */
+    fun pasteSucceeded(
+        operationResults: List<Boolean?>,
+        verification: PasteVerificationResult
+    ): Boolean = operationsSucceeded(operationResults) && countsAsPasted(verification)
 }

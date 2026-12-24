@@ -173,3 +173,8 @@ The English layout is untouched (not mirrored). Tests: full suite green.
   that expose no surrounding text are UNVERIFIABLE (counted as pasted only
   when commit did not throw).
 - Tests: 184/184 JVM green. NOT VERIFIED ON DEVICE.
+
+### 2026-12-24 — v29 third review fix: InputConnection Boolean results in chip paste path — JVM tests; device pending
+
+- Chip paste path now records every `deleteSurroundingText()` / `commitText()` Boolean result, stops on `false`, and consumes the clipboard chip only when all executed edits returned true AND cursor verification is not FAILED. `UNVERIFIABLE` (editor hides surrounding text) cannot override a refused edit.
+- Pure policy: `ClipboardPasteVerificationPolicy.operationsSucceeded()` + `pasteSucceeded()`; tests added. NOT VERIFIED ON DEVICE.
