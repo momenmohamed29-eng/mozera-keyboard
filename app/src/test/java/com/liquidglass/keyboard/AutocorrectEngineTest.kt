@@ -2,6 +2,7 @@ package com.liquidglass.keyboard
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AutocorrectEngineTest {
@@ -43,5 +44,25 @@ class AutocorrectEngineTest {
     @Test
     fun doesNotNormalizeIdentifiers() {
         assertEquals("ahmed@example.com", ArabicHamzaNormalizer.normalizeWord("ahmed@example.com"))
+    }
+
+    @Test
+    fun arabicConfusionWeightFindsAktharForAhtr() {
+        // User bug H: typing «اطتر» must reach «أكثر».
+        val candidates = listOf("أكثر", "أحمد", "كتاب", "اخر")
+        val shown = AutocorrectEngine.correctionCandidates("اطتر", candidates, true, limit = 2)
+        assertTrue(shown.contains("أكثر"))
+        assertEquals("أكثر", AutocorrectEngine.correction("اطتر", candidates, true))
+    }
+
+    @Test
+    fun arabicConfusionWeightStillRejectsAmbiguousWords() {
+        // A valid word that only matches distractors at equal cost stays alone.
+        assertNull(AutocorrectEngine.correction("صباح", listOf("صباح"), true))
+    }
+
+    @Test
+    fun arabicKeyboardNeighbourTypoIsFound() {
+        assertEquals("كتاب", AutocorrectEngine.correction("كطاب", listOf("كتاب", "حساب"), true))
     }
 }

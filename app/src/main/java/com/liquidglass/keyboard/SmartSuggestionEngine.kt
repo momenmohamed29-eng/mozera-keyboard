@@ -13,9 +13,14 @@ data class KeyboardSuggestion(
 )
 
 object SmartSuggestionEngine {
+    /** Precompiled patterns: creating Regex per keystroke was measurable typing lag. */
+    private val LAST_WORD_PATTERN = Regex("""[\p{L}\p{N}._%+'@-]+$""")
+    private val TRAILING_WORD_PATTERN = Regex("""[\p{L}\p{N}._%+'@-]+$""")
+    private val SUFFIX_PATTERN = Regex("""[\p{L}]+(?:\s+[\p{L}]+)?$""")
+
     /** Unicode-safe final word extraction shared by live completion and tests. */
     fun lastWordPrefix(textBeforeCursor: String): String =
-        Regex("""[\p{L}\p{N}._%+\'@-]+$""").find(textBeforeCursor.trimEnd())?.value.orEmpty()
+        LAST_WORD_PATTERN.find(textBeforeCursor.trimEnd())?.value.orEmpty()
 
     private val arabic = mapOf(
         "هاي" to listOf("إزيك؟", "عامل إيه؟", "أخبارك إيه؟"),
@@ -514,7 +519,7 @@ object SmartSuggestionEngine {
         val trimmed = textBeforeCursor.trimEnd()
         if (trimmed.isEmpty()) return emptyList()
         val isAfterSpace = textBeforeCursor.lastOrNull()?.isWhitespace() == true
-        val lastWord = Regex("[\\p{L}\\p{N}._%+'@-]+$").find(trimmed)?.value ?: return emptyList()
+        val lastWord = LAST_WORD_PATTERN.find(trimmed)?.value ?: return emptyList()
         val normalizedLastWord = KeyboardTextNormalizer.normalize(lastWord)
         if (normalizedLastWord.isEmpty()) return emptyList()
 
@@ -525,7 +530,7 @@ object SmartSuggestionEngine {
         if (isAfterSpace) {
             val beforeLast = trimmed.dropLast(lastWord.length).trimEnd()
             val prevNorm = KeyboardTextNormalizer.normalize(
-                Regex("""[\p{L}\p{N}._%+'@-]+$""").find(beforeLast)?.value ?: ""
+                TRAILING_WORD_PATTERN.find(beforeLast)?.value ?: ""
             )
             val next = (if (prevNorm.isNotEmpty()) {
                 nextWordsFor(isArabic, "$prevNorm $normalizedLastWord")
@@ -535,7 +540,7 @@ object SmartSuggestionEngine {
             return next.map { KeyboardSuggestion(it, 0) }
         }
 
-        val suffix = Regex("[\\p{L}]+(?:\\s+[\\p{L}]+)?$").find(trimmed)?.value ?: lastWord
+        val suffix = SUFFIX_PATTERN.find(trimmed)?.value ?: lastWord
         val phraseDictionary = if (isArabic) arabicPhrases else englishPhrases
         phraseDictionary[KeyboardTextNormalizer.normalize(suffix)]?.let { phrases ->
             return mergeEmoji(phrases.map { KeyboardSuggestion(it, suffix.length) }, lastWord, isArabic)
@@ -554,10 +559,24 @@ object SmartSuggestionEngine {
         // suggestions that the offline lexicon can still provide.
         val fallbackWords = if (isArabic) arabicWords else englishWords
         val completions = (dictionaryCandidates.asSequence() + fallbackWords.asSequence())
-            .filter { KeyboardTextNormalizer.normalize(it).startsWith(normalizedLastWord) && KeyboardTextNormalizer.normalize(it) != normalizedLastWord }
+            .filter { candidate ->
+                val norm = KeyboardTextNormalizer.normalize(candidate)
+                if (norm == normalizedLastWord) return@filter false
+                // Multi-word learned entries are already matched to the typed
+                // trailing words by the personal lexicon; keep them intact.
+                if (norm.contains(' ')) return@filter true
+                norm.startsWith(normalizedLastWord)
+            }
             .distinctBy { KeyboardTextNormalizer.normalize(it) }
             .take(4)
-            .map { KeyboardSuggestion(it, lastWord.length) }
+            .map { candidate ->
+                val replace = if (candidate.contains(' ')) {
+                    PersonalLexiconPolicy.matchMultiWord(
+                        PersonalEntry(candidate, PersonalEntryKind.WORD, 2), textBeforeCursor
+                    ).takeIf { it > 0 } ?: lastWord.length
+                } else lastWord.length
+                KeyboardSuggestion(candidate, replace)
+            }
             .toList()
 
         val result = mutableListOf<KeyboardSuggestion>()
@@ -572,7 +591,12 @@ object SmartSuggestionEngine {
         // Corrections target the word being TYPED. After a space the strip is
         // pure next-word prediction — never a re-correction of the previous
         // word (test contract + Gboard behavior).
-        if (normalizedLastWord.length >= 3 && !isAfterSpace) {
+        // A word that is already valid in the supplied dictionary/personal
+        // vocabulary is never flagged as a typo (user bug B/H).
+        val typedIsKnownWord = dictionaryCandidates.any {
+            KeyboardTextNormalizer.normalize(it) == normalizedLastWord
+        }
+        if (normalizedLastWord.length >= 3 && !isAfterSpace && !typedIsKnownWord) {
             val firstChar = normalizedLastWord.firstOrNull()
             val pool = ((if (isArabic) arabicByFirst else englishByFirst)[firstChar].orEmpty())
                 .asSequence()
@@ -581,14 +605,27 @@ object SmartSuggestionEngine {
                     kotlin.math.abs(n.length - normalizedLastWord.length) <= 2
                 }
                 .take(600) + dictionaryCandidates
-            AutocorrectEngine.correctionCandidates(lastWord, pool.toList(), isArabic, limit = 1)
-                .firstOrNull()
-                ?.let { fixed ->
-                    if (KeyboardTextNormalizer.normalize(fixed) != normalizedLastWord) {
+            AutocorrectEngine.correctionCandidates(lastWord, pool.toList(), isArabic, limit = 2)
+                .forEach { fixed ->
+                    if (KeyboardTextNormalizer.normalize(fixed) != normalizedLastWord && result.size < 3) {
                         addWord(KeyboardSuggestion(fixed, lastWord.length))
                         correctionShown = true
                     }
                 }
+        }
+
+        // Bilingual phrase completion (user bug D): recognize the trailing
+        // typed words as the beginning of a curated phrase. Runs off the main
+        // thread with the rest of suggestion generation; only phrases that
+        // actually complete the typed text are returned.
+        if (result.size < 4) {
+            PhraseStore.suggest(textBeforeCursor, isArabic, limit = 2).forEach { match ->
+                if (result.size < 4 && match.text.length <= 60 &&
+                    KeyboardTextNormalizer.normalize(match.text) != normalizedTypedTail(trimmed)
+                ) {
+                    addWord(KeyboardSuggestion(match.text, match.replaceLength))
+                }
+            }
         }
 
         // Context first (Gboard's ranking): the word after the PRECEDING
@@ -596,7 +633,7 @@ object SmartSuggestionEngine {
         // "هبعت" context yields "هبعت" before generic corpus matches.
         val beforeLast = trimmed.dropLast(lastWord.length).trimEnd()
         val prevNorm = KeyboardTextNormalizer.normalize(
-            Regex("""[\p{L}\p{N}._%+'@-]+$""").find(beforeLast)?.value ?: ""
+            TRAILING_WORD_PATTERN.find(beforeLast)?.value ?: ""
         )
         if (prevNorm.isNotEmpty()) {
             nextWordsFor(isArabic, prevNorm).forEach { next ->
@@ -614,6 +651,8 @@ object SmartSuggestionEngine {
         if (correctionShown && result.size < 4 &&
             result.none { KeyboardTextNormalizer.normalize(it.text) == normalizedLastWord }
         ) {
+            // The typed word chip replaces nothing: keep the user's own word
+            // visible beside the correction (tapping it only adds the space).
             addWord(KeyboardSuggestion(lastWord, 0))
         }
 
@@ -626,5 +665,8 @@ object SmartSuggestionEngine {
         }
         return mergeEmoji(result, lastWord, isArabic)
     }
+
+    private fun normalizedTypedTail(trimmed: String): String =
+        KeyboardTextNormalizer.normalize(trimmed.takeLast(60))
 
 }

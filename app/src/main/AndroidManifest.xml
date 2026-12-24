@@ -17,8 +17,11 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
+    <!-- Clipboard contents, saved snippets and the personal lexicon are
+         device-local private data. They must never enter cloud/ADB backups. -->
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
         android:icon="@mipmap/ic_launcher"
         android:label="MOZERA Keyboard"
         android:roundIcon="@mipmap/ic_launcher"

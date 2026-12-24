@@ -39,4 +39,38 @@ class PersonalLexiconPolicyTest {
         assertEquals("mozera", PersonalLexiconPolicy.completedToken("I use mozera "))
         assertNull(PersonalLexiconPolicy.completedToken("stilltyping"))
     }
+
+    @Test
+    fun arabicMultiWordNameIsLearnedAsOnePhrase() {
+        assertEquals(
+            "محمد عبد الرحيم",
+            PersonalLexiconPolicy.completedPhrase("ارسلت الى محمد عبد الرحيم ")
+        )
+        assertNull(PersonalLexiconPolicy.completedPhrase("singleword "))
+    }
+
+    @Test
+    fun manualDictionaryAcceptsMultiWordNames() {
+        assertEquals(
+            PersonalEntryKind.WORD,
+            PersonalLexiconPolicy.classifyManualEntry("محمد عبد الرحيم")
+        )
+        assertEquals(PersonalEntryKind.WORD, PersonalLexiconPolicy.classifyManualEntry("Moza"))
+        assertNull(PersonalLexiconPolicy.classifyManualEntry("12345"))
+    }
+
+    @Test
+    fun multiWordEntryMatchesTypedTrailingWordsAndReplacesExactSpan() {
+        val entry = PersonalEntry("محمد عبد الرحيم", PersonalEntryKind.WORD, 2)
+        assertEquals("محمد عب".length, PersonalLexiconPolicy.matchMultiWord(entry, "ارسل الى محمد عب"))
+        assertEquals(0, PersonalLexiconPolicy.matchMultiWord(entry, "ارسل الى محمد عبد الرحيم"))
+        assertEquals(0, PersonalLexiconPolicy.matchMultiWord(entry, "ارسل الى"))
+    }
+
+    @Test
+    fun arabicWordPrefixStillMatchesPersonalEntry() {
+        val entry = PersonalEntry("محمد", PersonalEntryKind.WORD, 2)
+        assertTrue(PersonalLexiconPolicy.matchesPrefix(entry, "مح"))
+        assertFalse(PersonalLexiconPolicy.matchesPrefix(entry, "حم"))
+    }
 }

@@ -912,12 +912,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchClipboardImagePicker() {
-        val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "image/*"
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        val modern = android.os.Build.VERSION.SDK_INT >= 33
+        val picker = if (modern) {
+            // Android 13+ system photo picker: works with selected-photo /
+            // partial access and needs no media permission (user bug E).
+            Intent(android.provider.MediaStore.ACTION_PICK_IMAGES).apply {
+                type = "image/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+        } else {
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
         }
-        startActivityForResult(picker, REQUEST_CLIPBOARD_IMAGE)
+        runCatching { startActivityForResult(picker, REQUEST_CLIPBOARD_IMAGE) }.onFailure {
+            val fallback = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching { startActivityForResult(fallback, REQUEST_CLIPBOARD_IMAGE) }.onFailure {
+                android.widget.Toast.makeText(this, "تعذر فتح منتقي الصور.", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     @Deprecated("Uses the system document picker for Android compatibility")
@@ -928,56 +948,105 @@ class MainActivity : AppCompatActivity() {
                 android.widget.Toast.makeText(this, "الحافظة الذكية متوقفة؛ فعّلها أولاً.", android.widget.Toast.LENGTH_SHORT).show()
                 return
             }
-            val uri: Uri = data?.data ?: return
+            val uris = mutableListOf<Uri>()
+            val clip = data?.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                }
+            }
+            data?.data?.let { if (uris.isEmpty()) uris.add(it) }
+            if (uris.isEmpty()) return
+            // Copying, decoding and hashing run on a worker thread so the
+            // settings UI never freezes on large camera photos.
+            Thread {
+                var imported = 0
+                var firstError: String? = null
+                for (uri in uris) {
+                    val error = importClipboardImageFromUri(uri)
+                    if (error == null) imported++ else if (firstError == null) firstError = error
+                }
+                runOnUiThread {
+                    val message = when {
+                        imported > 0 -> "تمت إضافة $imported صورة إلى الحافظة الذكية"
+                        else -> "تعذر حفظ الصورة: " + (firstError ?: "خطأ")
+                    }
+                    android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
+                    if (imported > 0) notifyKeyboardSettingsChanged()
+                    if (intent.getBooleanExtra("pick_clipboard_image", false)) finish()
+                }
+            }.start()
+        }
+    }
+
+    /**
+     * Copies one picked image into app-private storage with a real decode
+     * probe and content-hash duplicate check. Returns null on success, or a
+     * short error message on failure (user bug E).
+     */
+    private fun importClipboardImageFromUri(uri: Uri): String? {
+        return try {
             val mimeType = contentResolver.getType(uri) ?: "image/jpeg"
-            if (!mimeType.startsWith("image/")) {
-                android.widget.Toast.makeText(this, "الملف المحدد ليس صورة.", android.widget.Toast.LENGTH_SHORT).show()
-                return
+            if (!ClipboardImagePolicy.isSupportedImageMime(mimeType)) {
+                return "الملف المحدد ليس صورة"
             }
-            val extension = when (mimeType.substringAfter('/').lowercase()) {
-                "jpeg", "jpg" -> ".jpg"
-                "png" -> ".png"
-                "webp" -> ".webp"
-                "gif" -> ".gif"
-                else -> ".img"
-            }
+            val extension = ClipboardImagePolicy.extensionForMime(mimeType)
             val imageDirectory = File(filesDir, "clipboard-images").apply { mkdirs() }
-            val imageFile = File(imageDirectory, "mozera_${System.currentTimeMillis()}$extension")
+            val imageFile = File(imageDirectory, "mozera_${System.currentTimeMillis()}_${System.nanoTime() % 1000}$extension")
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            var totalBytes = 0L
             try {
                 contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(imageFile).use { output ->
                         val buffer = ByteArray(8192)
-                        var totalBytes = 0L
                         while (true) {
                             val count = input.read(buffer)
                             if (count < 0) break
                             totalBytes += count
-                            if (totalBytes > 20L * 1024L * 1024L) {
-                                throw IllegalStateException("حجم الصورة أكبر من 20 ميجابايت.")
+                            if (!ClipboardImagePolicy.isWithinSizeLimit(totalBytes)) {
+                                throw IllegalStateException("حجم الصورة أكبر من 20 ميجابايت")
                             }
+                            digest.update(buffer, 0, count)
                             output.write(buffer, 0, count)
                         }
                     }
                 } ?: throw IllegalStateException("تعذر فتح الصورة المختارة")
-                if (imageFile.length() == 0L) throw IllegalStateException("ملف الصورة فارغ.")
+                if (imageFile.length() == 0L) throw IllegalStateException("ملف الصورة فارغ")
             } catch (error: Exception) {
                 imageFile.delete()
-                android.widget.Toast.makeText(this, "تعذر حفظ الصورة: " + (error.localizedMessage ?: "خطأ"), android.widget.Toast.LENGTH_LONG).show()
-                return
+                return error.localizedMessage ?: "تعذر قراءة الصورة"
             }
+            // Real pixel decode probe: corrupt or unsupported files never enter the grid.
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(imageFile.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                imageFile.delete()
+                return "تعذر فك ترميز الصورة"
+            }
+            val hash = digest.digest().joinToString("") { "%02x".format(it) }
+            val dedupeKey = ClipboardImagePolicy.dedupeKey(imageFile.length(), hash)
             val prefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
+            val hashes = (prefs.getStringSet("image_hashes", emptySet()) ?: emptySet()).toMutableSet()
+            if (dedupeKey in hashes) {
+                imageFile.delete()
+                return null
+            }
             val images = (prefs.getStringSet("images", emptySet()) ?: emptySet()).toMutableSet()
             images.add(imageFile.name)
+            hashes.add(dedupeKey)
             val pinned = prefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
-            val excess = (images.size - 50).coerceAtLeast(0)
+            val excess = ClipboardImagePolicy.evictionCount(images.size, pinned.size)
             images.filterNot { it in pinned }.sorted().take(excess).forEach { oldName ->
                 File(imageDirectory, oldName).delete()
                 images.remove(oldName)
             }
-            prefs.edit().putStringSet("images", images).apply()
-            notifyKeyboardSettingsChanged()
-            android.widget.Toast.makeText(this, "تمت إضافة الصورة إلى الحافظة الذكية", android.widget.Toast.LENGTH_SHORT).show()
-            if (intent.getBooleanExtra("pick_clipboard_image", false)) finish()
+            prefs.edit()
+                .putStringSet("images", images)
+                .putStringSet("image_hashes", hashes)
+                .apply()
+            null
+        } catch (error: Exception) {
+            error.localizedMessage ?: "خطأ"
         }
     }
 

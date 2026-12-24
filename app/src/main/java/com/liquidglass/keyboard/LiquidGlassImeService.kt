@@ -180,6 +180,7 @@ class LiquidGlassImeService : InputMethodService() {
             runCatching {
                 KeyboardDictionary.preload(this@LiquidGlassImeService)
                 SmartSuggestionEngine.warmUp()
+                PhraseStore.warmUp()
             }
             // ML Kit language packs used to download on FIRST translation
             // open → "بينزل الحزم… مرة تشتغل ومرة لا". Warm both chat pairs
@@ -196,23 +197,10 @@ class LiquidGlassImeService : InputMethodService() {
                     }
                 }
             }
-            // Self-heal: delete stored tiles that decode to a flat color —
-            // the solid-white squares he keeps seeing are dead files from
-            // older saves; they must never render again.
-            runCatching {
-                val dir = java.io.File(filesDir, "clipboard-images")
-                val stale = dir.listFiles()?.filter { file ->
-                    file.isFile && runCatching {
-                        decodeSampledBitmap(file.absolutePath, 96, 96) == null
-                    }.getOrDefault(false)
-                }.orEmpty()
-                if (stale.isNotEmpty()) {
-                    val prefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
-                    val names = (prefs.getStringSet("images", emptySet()) ?: emptySet()).toMutableSet()
-                    stale.forEach { file -> file.delete(); names.remove(file.name) }
-                    prefs.edit().putStringSet("images", names).apply()
-                }
-            }
+            // Never auto-delete stored clipboard images at startup: the old
+            // self-heal treated mostly-flat screenshots as "stale" and removed
+            // real user images. Broken tiles now show an explicit placeholder
+            // instead of a blank white square (user bug E).
         }
         val filter = IntentFilter().apply { addAction(ACTION_LAYOUT_CHANGED); addAction(ACTION_START_VOICE) }
         if (Build.VERSION.SDK_INT >= 33) {
@@ -296,6 +284,8 @@ class LiquidGlassImeService : InputMethodService() {
     /** Clipboard thumbnails decode off the main thread — a panel full of
      *  screenshots used to jank (and fail silently into blank tiles). */
     internal val imageExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
+    /** Decoded clipboard thumbnails keyed by stored file name (panel rebuilds stay instant). */
+    internal val clipboardThumbnailCache = android.util.LruCache<String, android.graphics.Bitmap>(32)
     /** Live enter/search key — the label is refreshed on every input start so
      *  a stale search glyph never shows in a chat (and vice versa). */
     private var enterButton: TextView? = null
@@ -978,8 +968,13 @@ class LiquidGlassImeService : InputMethodService() {
                                 allowWords = learnWords
                             )
                             if (learnWords) {
+                                // Multi-word names/expressions (e.g. «محمد عبد الرحيم»)
+                                // are learned as one unit after two uses.
+                                PersonalLexiconPolicy.completedPhrase(before)?.let { phrase ->
+                                    PersonalLexiconStore.learnCompletedPhrase(this, phrase, allowWords = true)
+                                }
                                 val prevWord = before.dropLast(token.length).trimEnd()
-                                    .split(Regex("\\s+")).lastOrNull()
+                                    .split(whitespacePattern).lastOrNull()
                                 if (prevWord != null) {
                                     NextWordStore.learn(this, prevWord, token)
                                 }
@@ -1025,11 +1020,8 @@ class LiquidGlassImeService : InputMethodService() {
                         KeyboardLanguages.all
                     ) ?: return@post
                     if (targetId == currentLanguage.id) return@post
-                    KeyboardPrefs.setLanguageId(this, targetId)
-                    isShiftActive = false
-                    isCapsLock = false
-                    isSymbolsLayout = false
-                    if (isInputViewShown) setInputView(onCreateInputView())
+                    if (isInputViewShown) applyLanguageSwitch(targetId)
+                    else KeyboardPrefs.setLanguageId(this, targetId)
                 }
             }
             .addOnFailureListener {
@@ -1055,6 +1047,21 @@ class LiquidGlassImeService : InputMethodService() {
 
     private var suggestionsDebouncePending = false
 
+    /** Undo stack for automatic corrections (user bug B). Main thread only. */
+    private val correctionHistory = CorrectionHistory()
+    /** Correction math never blocks the space key (user bug A). */
+    private val correctionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "MOZERA-Autocorrect").apply { isDaemon = true }
+    }
+    /** Suggestion ranking/prediction never blocks key input (user bug A). */
+    private val suggestionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "MOZERA-Suggestions").apply { isDaemon = true }
+    }
+    private var correctionRequestId = 0
+
+    private val wordAtEndPattern = Regex("[\\p{L}\\p{M}\\p{N}._%+'@-]+$")
+    private val whitespacePattern = Regex("\\s+")
+
     /**
      * Coalesce suggestion refreshes: fast typing fires this on every commit
      * and the synchronous prefix pass + IPC caused visible lag (user
@@ -1072,7 +1079,6 @@ class LiquidGlassImeService : InputMethodService() {
 
     private fun updateSmartSuggestionsNow() {
         val strip = suggestionStrip ?: return
-        val toolbar = toolbarView ?: return
         suggestionRequestId += 1
         val requestId = suggestionRequestId
         val editor = currentInputEditorInfo
@@ -1094,10 +1100,6 @@ class LiquidGlassImeService : InputMethodService() {
         }
 
         val prefix = SmartSuggestionEngine.lastWordPrefix(before)
-        // Follow the language of the word being typed, not just the keyboard
-        // mode: English words in the Arabic layout get English suggestions and
-        // vice versa (user feedback 2026-12-23: "English/Arabic gets mixed
-        // up"). Mixed script falls back to the active layout.
         val wordHasArabic = prefix.any { it in '؀'..'ۿ' }
         val wordHasLatin = prefix.any { it in 'a'..'z' || it in 'A'..'Z' }
         val isArabic = when {
@@ -1105,81 +1107,109 @@ class LiquidGlassImeService : InputMethodService() {
             wordHasLatin && !wordHasArabic -> false
             else -> currentLanguage.isArabic
         }
-        // Gboard strip rules (user feedback: "typing Arabic, it suggests
-        // French/English"): predictions follow the word being typed, and the
-        // cursor sitting AFTER foreign text (empty prefix, foreign context)
-        // must never leak that foreign context into this keyboard — only the
-        // clipboard chip may show in that state.
-        val lastWord = before.trim().split(Regex("\\s+")).lastOrNull().orEmpty()
+        val lastWord = before.trim().split(whitespacePattern).lastOrNull().orEmpty()
         val lastWordLatin = lastWord.any { it in 'a'..'z' || it in 'A'..'Z' }
         val lastWordArabic = lastWord.any { it in '؀'..'ۿ' }
         val contextForeign = prefix.isEmpty() &&
             ((currentLanguage.isArabic && lastWordLatin) || (!currentLanguage.isArabic && lastWordArabic))
-        val personalCandidates = if (prefix.isNotEmpty()) {
-            runCatching { PersonalLexiconStore.completions(this, prefix) }.getOrDefault(emptyList())
-        } else emptyList()
-        // Stable first paint: mid-word shows the personal candidates only and
-        // the async dictionary pass upgrades the row once — no more chips
-        // flickering in and out ("اقتراح كل شوية بيقعد يظهر لي").
         val afterSpace = before.lastOrNull()?.isWhitespace() == true
-        val immediate = when {
-            contextForeign -> emptyList()
-            afterSpace -> {
-                val learned = runCatching {
-                    NextWordStore.next(this, lastWord)
-                }.getOrDefault(emptyList())
-                val base = runCatching {
-                    SmartSuggestionEngine.suggest(before, isArabic, emptyList())
-                }.getOrDefault(emptyList())
-                val merged = (base + learned.map { KeyboardSuggestion(it, 0) })
-                    .distinctBy { it.text }
-                // NEVER blank after a space (his demand: "تفضل تقترح"): if the
-                // model has nothing for this word, offer high-frequency
-                // continuations so the strip always stays alive.
-                if (merged.isNotEmpty()) merged.take(4)
-                else {
-                    (if (isArabic) {
-                        listOf("اللي", "في", "من", "على", "تمام", "بس", "لو", "حتى")
-                    } else {
-                        listOf("the", "to", "and", "you", "a", "in", "of", "for")
-                    }).map { KeyboardSuggestion(it, 0) }
-                }
-            }
-            personalCandidates.isNotEmpty() -> personalCandidates.map {
-                KeyboardSuggestion(it, lastWord.length)
-            }
-            else -> runCatching {
-                SmartSuggestionEngine.suggest(before, isArabic, emptyList())
-            }.getOrDefault(emptyList())
-        }
+
         // The clipboard chip is ALWAYS the first slot (Gboard): copied text
-        // surfaces in the strip even while word suggestions exist — it used
-        // to appear only when nothing else matched, i.e. never.
+        // surfaces in the strip even while word suggestions exist.
         val clipChip = clipboardFallbackSuggestion(before).firstOrNull()
         lastOfferedClipText = clipChip?.text
         val imageChip = if (clipboardChipActive && clipboardChipImageName != null &&
             android.os.SystemClock.elapsedRealtime() - clipboardChipAtMs <= 8000
         ) KeyboardSuggestion(IMAGE_CHIP_TEXT, 0) else null
-        val mergedStrip = (listOfNotNull(clipChip, imageChip) + immediate)
-            .distinctBy { it.text }
-            .take(suggestionViews.size.coerceAtLeast(1))
-        renderSuggestions(mergedStrip)
 
-        // Dictionary indexing remains off the IME main thread. Personal
-        // completions are prepended so frequently used user terms rank first.
-        if (!contextForeign && prefix.isNotEmpty() && before.lastOrNull()?.isWhitespace() != true) {
-            KeyboardDictionary.completionsAsync(this, prefix, isArabic) { candidates ->
-                if (requestId != suggestionRequestId) return@completionsAsync
-                val latest = if (isTranslationPanelVisible) {
-                    translationInputField?.text?.toString()
-                } else currentInputConnection?.getTextBeforeCursor(100, 0)?.toString()
-                if (latest != before) return@completionsAsync
-                val merged = (personalCandidates + candidates).distinct()
-                renderSuggestions(runCatching {
-                    SmartSuggestionEngine.suggest(before, isArabic, merged)
-                }.getOrDefault(emptyList()))
+        // Everything below is pure/offline work. It runs on a background
+        // executor so key input and the space key never wait for suggestion
+        // ranking, phrase matching or correction candidates (user bug A).
+        val appContext = applicationContext
+        suggestionExecutor.execute {
+            val immediate = runCatching {
+                computeImmediateSuggestions(appContext, before, isArabic, afterSpace)
+            }.getOrDefault(emptyList())
+            handler.post {
+                if (requestId != suggestionRequestId) return@post
+                val mergedStrip = (listOfNotNull(clipChip, imageChip) + immediate)
+                    .distinctBy { it.text }
+                    .take(suggestionViews.size.coerceAtLeast(1))
+                renderSuggestions(mergedStrip)
+            }
+
+            // Dictionary indexing remains off the IME main thread. Personal
+            // completions are prepended so frequently used user terms rank first.
+            if (!contextForeign && prefix.isNotEmpty() && !afterSpace) {
+                KeyboardDictionary.completionsAsync(appContext, prefix, isArabic) { candidates ->
+                    suggestionExecutor.execute {
+                        val latest = if (requestId != suggestionRequestId) null else before
+                        if (latest == null) return@execute
+                        val merged = runCatching {
+                            val personal = PersonalLexiconStore.completionsForContext(appContext, before)
+                                .map { it.first }
+                            (personal + candidates).distinct()
+                        }.getOrDefault(candidates)
+                        val suggestions = runCatching {
+                            SmartSuggestionEngine.suggest(before, isArabic, merged)
+                        }.getOrDefault(emptyList())
+                        handler.post {
+                            if (requestId != suggestionRequestId) return@post
+                            val latestText = if (isTranslationPanelVisible) {
+                                translationInputField?.text?.toString()
+                            } else currentInputConnection?.getTextBeforeCursor(100, 0)?.toString()
+                            if (latestText != before) return@post
+                            renderSuggestions(suggestions)
+                        }
+                    }
+                }
             }
         }
+    }
+
+    /** Pure/offline suggestion assembly — safe to run off the main thread. */
+    private fun computeImmediateSuggestions(
+        appContext: Context,
+        before: String,
+        isArabic: Boolean,
+        afterSpace: Boolean
+    ): List<KeyboardSuggestion> {
+        if (afterSpace) {
+            val lastWord = before.trim().split(whitespacePattern).lastOrNull().orEmpty()
+            val learned = runCatching {
+                NextWordStore.next(appContext, lastWord)
+            }.getOrDefault(emptyList())
+            val base = runCatching {
+                SmartSuggestionEngine.suggest(before, isArabic, emptyList())
+            }.getOrDefault(emptyList())
+            val merged = (base + learned.map { KeyboardSuggestion(it, 0) })
+                .distinctBy { it.text }
+            // NEVER blank after a space: fall back to high-frequency continuations.
+            if (merged.isNotEmpty()) return merged.take(4)
+            return (if (isArabic) {
+                listOf("اللي", "في", "من", "على", "تمام", "بس", "لو", "حتى")
+            } else {
+                listOf("the", "to", "and", "you", "a", "in", "of", "for")
+            }).map { KeyboardSuggestion(it, 0) }
+        }
+        val personal = runCatching {
+            PersonalLexiconStore.completionsForContext(appContext, before)
+        }.getOrDefault(emptyList())
+        val personalValues = personal.map { it.first }
+        val engine = runCatching {
+            SmartSuggestionEngine.suggest(before, isArabic, personalValues)
+        }.getOrDefault(emptyList())
+        // Learned personal words/names rank first, then the engine's strip.
+        val result = ArrayList<KeyboardSuggestion>(5)
+        personal.forEach { (value, replace) ->
+            if (result.none { KeyboardTextNormalizer.normalize(it.text) == KeyboardTextNormalizer.normalize(value) }) {
+                result.add(KeyboardSuggestion(value, replace))
+            }
+        }
+        engine.forEach { suggestion ->
+            if (result.none { it.text == suggestion.text } && result.size < 4) result.add(suggestion)
+        }
+        return result.take(4)
     }
 
     private fun clipboardFallbackSuggestion(before: String): List<KeyboardSuggestion> {
@@ -1220,33 +1250,80 @@ class LiquidGlassImeService : InputMethodService() {
                 chip.typeface = android.graphics.Typeface.DEFAULT
                 chip.textSize = 13f
             }
+            // Lightweight tactile feedback on suggestion selection (user §6B).
+            chip.setOnTouchListener { view, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN &&
+                    !KeyboardPrefs.isReducedMotionEnabled(this@LiquidGlassImeService)
+                ) {
+                    view.animate().scaleX(0.94f).scaleY(0.94f).setDuration(60L)
+                        .withEndAction {
+                            view.animate().scaleX(1f).scaleY(1f).setDuration(90L).start()
+                        }.start()
+                }
+                false
+            }
             chip.setOnClickListener {
                 val selected = suggestions.getOrNull(index) ?: return@setOnClickListener
                 val translationEditor = translationInputField?.takeIf { isTranslationPanelVisible }
                 if (translationEditor != null) {
                     val end = translationEditor.selectionEnd.coerceAtLeast(0)
                     val start = (end - selected.replaceLength).coerceAtLeast(0)
-                    translationEditor.text?.replace(start, end, selected.text)
-                    translationEditor.setSelection(start + selected.text.length)
+                    val text = translationEditor.text
+                    val plan = SuggestionCommitPolicy.plan(
+                        suggestion = selected.text,
+                        replaceLength = selected.replaceLength,
+                        beforeCursor = text?.substring(0, end).orEmpty(),
+                        afterCursor = text?.let { if (end < it.length) it.substring(end) else "" }.orEmpty(),
+                        isClipboardChip = false
+                    )
+                    val deleteStart = (end - plan.deleteBeforeCursor).coerceAtLeast(0)
+                    text?.replace(deleteStart, end, plan.textToCommit)
+                    var cursor = deleteStart + plan.textToCommit.length
+                    if (plan.appendSpace) {
+                        text?.insert(cursor.coerceAtMost(text.length), " ")
+                        cursor += 1
+                    }
+                    translationEditor.setSelection(cursor.coerceAtMost(text?.length ?: cursor))
+                    if (plan.textToCommit.contains(' ')) PhraseStore.recordUsage(plan.textToCommit)
                 } else if (selected.text == IMAGE_CHIP_TEXT) {
                     clipboardChipImageName?.let { insertClipboardImage(it) }
                 } else {
                     val connection = currentInputConnection ?: return@setOnClickListener
-                    // The typed word chip is already committed on the field:
-                    // tapping it just keeps it (never duplicate the letters).
-                    if (selected.replaceLength == 0) {
-                        val currentBefore = connection.getTextBeforeCursor(80, 0)?.toString().orEmpty()
-                        if (currentBefore.trimEnd().endsWith(selected.text)) return@setOnClickListener
-                    }
                     val isClipboardChip = selected.replaceLength == 0 &&
                         selected.text == lastOfferedClipText
-                    connection.deleteSurroundingText(selected.replaceLength, 0)
-                    connection.commitText(selected.text, 1)
-                    // Gboard chain: a tapped WORD suggestion lands with a
-                    // trailing space so the NEXT predictions appear immediately
-                    // (how → are → you → doing). Clipboard snippets paste
-                    // exactly as copied — no injected space.
-                    if (!isClipboardChip) connection.commitText(" ", 1)
+                    // User bug C: tapping a suggestion inserts it and exactly
+                    // one trailing space (no duplicates, no space after
+                    // clipboard snippets, emoji or terminal punctuation).
+                    val before = runCatching {
+                        connection.getTextBeforeCursor(200, 0)?.toString().orEmpty()
+                    }.getOrDefault("")
+                    val after = runCatching {
+                        connection.getTextAfterCursor(60, 0)?.toString().orEmpty()
+                    }.getOrDefault("")
+                    val plan = SuggestionCommitPolicy.plan(
+                        suggestion = selected.text,
+                        replaceLength = selected.replaceLength,
+                        beforeCursor = before,
+                        afterCursor = after,
+                        isClipboardChip = isClipboardChip
+                    )
+                    correctionRequestId += 1
+                    runCatching {
+                        if (plan.deleteBeforeCursor > 0) {
+                            connection.deleteSurroundingText(plan.deleteBeforeCursor, 0)
+                        }
+                        if (plan.textToCommit.isNotEmpty()) connection.commitText(plan.textToCommit, 1)
+                        if (plan.appendSpace) connection.commitText(" ", 1)
+                    }
+                    if (!isClipboardChip && plan.textToCommit.isNotEmpty()) {
+                        val normalized = KeyboardTextNormalizer.normalize(plan.textToCommit)
+                        if (plan.textToCommit.contains(' ')) PhraseStore.recordUsage(plan.textToCommit)
+                        if (normalized.isNotEmpty()) {
+                            val lastBefore = before.dropLast(selected.replaceLength.coerceAtMost(before.length))
+                                .trimEnd().substringAfterLast(' ')
+                            if (lastBefore.isNotEmpty()) NextWordStore.learn(this@LiquidGlassImeService, lastBefore, plan.textToCommit.substringAfterLast(' '))
+                        }
+                    }
                 }
             }
         }
@@ -1327,6 +1404,52 @@ class LiquidGlassImeService : InputMethodService() {
         return KeyboardDictionary.correctCached(word, isArabic, learnedWords) ?: word
     }
 
+    /**
+     * Applies autocorrection AFTER the boundary commit, on a background
+     * thread (user bug A). The boundary text is inserted immediately; the
+     * replacement is applied only when the editor still ends with exactly
+     * [typed]+[boundary], so fast typing is never clobbered.
+     */
+    private fun requestAsyncCorrection(connection: InputConnection, typed: String, boundary: String) {
+        val isArabic = currentLanguage.isArabic
+        val editor = currentInputEditorInfo
+        val requestId = ++correctionRequestId
+        val appContext = applicationContext
+        correctionExecutor.execute {
+            val corrected = runCatching {
+                val learned = PersonalLexiconStore.wordCandidatesNear(appContext, typed)
+                KeyboardDictionary.correctCached(typed, isArabic, learned)
+            }.getOrNull()
+            if (corrected == null || corrected == typed) return@execute
+            handler.post {
+                if (requestId != correctionRequestId) return@post
+                if (currentInputConnection !== connection || currentInputEditorInfo !== editor) return@post
+                if (!KeyboardPrefs.isAutocorrectEnabled(this@LiquidGlassImeService) ||
+                    isSensitiveEditor() || isAutocorrectExcludedEditor()
+                ) return@post
+                val expected = typed + boundary
+                val current = runCatching {
+                    connection.getTextBeforeCursor(200, 0)?.toString()
+                }.getOrNull().orEmpty()
+                if (!current.endsWith(expected)) return@post
+                runCatching {
+                    connection.deleteSurroundingText(expected.length, 0)
+                    connection.commitText(corrected + boundary, 1)
+                }.onSuccess {
+                    correctionHistory.record(CorrectionEdit(typed, corrected, boundary))
+                    updateSmartSuggestions()
+                }
+            }
+        }
+    }
+
+    /** A rejected correction teaches the keyboard to keep the user's word. */
+    private fun learnRejectedCorrection(edit: CorrectionEdit) {
+        runCatching {
+            if (edit.typedWord.isNotBlank()) PersonalLexiconStore.addWord(this, edit.typedWord)
+        }
+    }
+
     private fun correctEditableWordBeforeBoundary(field: EditText) {
         if (isAutocorrectExcludedEditor()) return
         val start = field.selectionStart.coerceAtLeast(0)
@@ -1358,12 +1481,27 @@ class LiquidGlassImeService : InputMethodService() {
         val connection = currentInputConnection ?: return
         if (isWordBoundary(value) && !isAutocorrectExcludedEditor()) {
             val before = connection.getTextBeforeCursor(100, 0)?.toString().orEmpty()
-            val match = Regex("[\\p{L}\\p{M}\\p{N}._%+'@-]+$").find(before)
+            val match = wordAtEndPattern.find(before)
             if (match != null) {
-                val corrected = correctedWord(match.value)
-                if (corrected != match.value) {
-                    connection.deleteSurroundingText(match.value.length, 0)
-                    connection.commitText(corrected + value, 1)
+                val typed = match.value
+                // Explicit hamza table: deterministic O(1) lookup.
+                val hamza = if (currentLanguage.isArabic &&
+                    KeyboardPrefs.isArabicHamzaNormalizationEnabled(this)
+                ) ArabicHamzaNormalizer.normalizeWord(typed) else typed
+                if (hamza != typed) {
+                    runCatching {
+                        connection.deleteSurroundingText(typed.length, 0)
+                        connection.commitText(hamza + value, 1)
+                    }.onSuccess {
+                        correctionHistory.record(CorrectionEdit(typed, hamza, value))
+                    }
+                    return
+                }
+                if (KeyboardPrefs.isAutocorrectEnabled(this)) {
+                    // Commit the boundary NOW; dictionary correction runs off
+                    // the main thread and applies only if state still matches.
+                    connection.commitText(value, 1)
+                    requestAsyncCorrection(connection, typed, value)
                     return
                 }
             }
@@ -1389,6 +1527,29 @@ class LiquidGlassImeService : InputMethodService() {
                 return
             }
         }
+        // Backspace immediately after an automatic correction restores the
+        // original typed word (user bug B).
+        val connection = currentInputConnection
+        if (connection != null && !isSensitiveEditor()) {
+            val before = runCatching {
+                connection.getTextBeforeCursor(160, 0)?.toString().orEmpty()
+            }.getOrDefault("")
+            val undo = correctionHistory.undo(before)
+            if (undo != null) {
+                correctionRequestId += 1
+                runCatching {
+                    connection.deleteSurroundingText(undo.deleteChars, 0)
+                    connection.commitText(undo.restoreText, 1)
+                }.onSuccess {
+                    learnRejectedCorrection(undo.edit)
+                    updateSmartSuggestions()
+                }
+                return
+            }
+        } else {
+            correctionHistory.clear()
+        }
+        correctionRequestId += 1
         sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
     }
 
@@ -2137,11 +2298,35 @@ class LiquidGlassImeService : InputMethodService() {
         } else {
             EnabledLanguagePolicy.swipeTarget(currentLanguage.id, enabledIds, swipeLeft)
         }
+        applyLanguageSwitch(nextId)
+    }
+
+    /**
+     * Switches language and plays the short directional layout transition
+     * (user request §6A): the incoming layout slides in from the side that
+     * matches the new layout direction. Skipped when reduced motion is on and
+     * never blocks key input — the view tree is already ready when it starts.
+     */
+    private fun applyLanguageSwitch(nextId: String) {
+        val wasArabic = currentLanguage.isArabic
         KeyboardPrefs.setLanguageId(this, nextId)
         isShiftActive = false
         isCapsLock = false
         isSymbolsLayout = false
-        setInputView(onCreateInputView())
+        val incoming = onCreateInputView()
+        setInputView(incoming)
+        val incomingArabic = KeyboardLanguages.find(nextId).isArabic
+        if (wasArabic == incomingArabic || KeyboardPrefs.isReducedMotionEnabled(this)) return
+        // Entering RTL arrives from the left, LTR arrives from the right.
+        val fromDp = if (incomingArabic) -22f else 22f
+        incoming.translationX = dp(1) * fromDp
+        incoming.alpha = 0.86f
+        incoming.animate()
+            .translationX(0f)
+            .alpha(1f)
+            .setDuration(140L)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .start()
     }
 
     private fun showLanguagePicker() {
@@ -2194,6 +2379,10 @@ class LiquidGlassImeService : InputMethodService() {
         languageDetectionRequestId += 1
         liveTranslationController?.close()
         liveTranslationController = null
+        correctionRequestId += 1
+        suggestionRequestId += 1
+        correctionExecutor.shutdownNow()
+        suggestionExecutor.shutdownNow()
         stopInlineVoice(cancel = true)
         suggestionViews.clear()
         if (clipboardListenerRegistered) {

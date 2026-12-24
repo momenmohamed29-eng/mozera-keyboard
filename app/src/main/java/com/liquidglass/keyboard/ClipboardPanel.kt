@@ -467,8 +467,8 @@ import java.io.FileOutputStream
                     val thumb = ImageView(this).apply {
                         scaleType = ImageView.ScaleType.FIT_CENTER
                         setPadding(dp(12), dp(12), dp(12), dp(12))
-                        // Opaque dark plate: the old translucent fill over the
-                        // light glass key drawable rendered as a WHITE square.
+                        // Opaque dark plate: a decode failure must read as a
+                        // deliberate placeholder, never a blank white square.
                         background = GradientDrawable().apply {
                             cornerRadius = dp(9).toFloat()
                             setColor(Color.rgb(22, 23, 28))
@@ -478,17 +478,41 @@ import java.io.FileOutputStream
                         imageTintList = android.content.res.ColorStateList.valueOf(
                             getColor(R.color.mozera_text_secondary)
                         )
-                        contentDescription = "صورة من الحافظة"
+                        contentDescription = "جاري تحميل صورة من الحافظة"
                         setOnClickListener { insertClipboardImage(file) }
                     }
-                    imageExecutor.execute {
-                        val bm = decodeSampledBitmap(file.absolutePath, dp(56), dp(56))
-                        thumb.post {
-                            if (bm != null) {
-                                thumb.imageTintList = null
-                                thumb.setPadding(0, 0, 0, 0)
-                                thumb.scaleType = ImageView.ScaleType.CENTER_CROP
-                                thumb.setImageBitmap(bm)
+                    fun applyBitmap(bitmap: android.graphics.Bitmap) {
+                        thumb.imageTintList = null
+                        thumb.setPadding(0, 0, 0, 0)
+                        thumb.scaleType = ImageView.ScaleType.CENTER_CROP
+                        thumb.setImageBitmap(bitmap)
+                        thumb.contentDescription = "صورة من الحافظة"
+                    }
+                    fun showBrokenPlaceholder() {
+                        // Explicit error state: dark plate + gallery icon + red
+                        // mark — clearly "cannot preview", never blank white.
+                        thumb.setImageResource(android.R.drawable.ic_menu_gallery)
+                        thumb.imageTintList = android.content.res.ColorStateList.valueOf(
+                            getColor(R.color.mozera_accent_soft)
+                        )
+                        thumb.contentDescription = "تعذر عرض هذه الصورة"
+                        thumb.background = GradientDrawable().apply {
+                            cornerRadius = dp(9).toFloat()
+                            setColor(Color.rgb(34, 22, 26))
+                            setStroke(dp(1), Color.argb(0x88, 0xFF, 0x6E, 0x7A))
+                        }
+                    }
+                    val cachedThumb = clipboardThumbnailCache.get(file.name)
+                    if (cachedThumb != null && !cachedThumb.isRecycled) {
+                        applyBitmap(cachedThumb)
+                    } else {
+                        imageExecutor.execute {
+                            val bm = runCatching {
+                                decodeSampledBitmapForDisplay(file.absolutePath, dp(64), dp(64))
+                            }.getOrNull()
+                            if (bm != null) clipboardThumbnailCache.put(file.name, bm)
+                            thumb.post {
+                                if (bm != null) applyBitmap(bm) else showBrokenPlaceholder()
                             }
                         }
                     }
@@ -831,33 +855,54 @@ import java.io.FileOutputStream
         imageExecutor.execute { runCatching { importLatestScreenshot() } }
     }
 
+    /**
+     * Imports every NEW screenshot added since the last import (not only the
+     * single newest one — user audit risk 1). Uses RELATIVE_PATH on Android
+     * 10+ instead of the deprecated MediaStore.DATA column, with a DATA
+     * fallback only for older supported versions.
+     */
     internal fun LiquidGlassImeService.importLatestScreenshot() {
         if (!KeyboardPrefs.isScreenshotImportEnabled(this) || !hasScreenshotPermission()) return
         try {
             val clipPrefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
             val lastImported = clipPrefs.getLong("last_screenshot_import", 0L)
             val uri = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            val pathColumn = if (modern) {
+                android.provider.MediaStore.MediaColumns.RELATIVE_PATH
+            } else {
+                @Suppress("DEPRECATION")
+                android.provider.MediaStore.MediaColumns.DATA
+            }
             val projection = arrayOf(
                 android.provider.MediaStore.Images.Media._ID,
                 android.provider.MediaStore.Images.Media.DATE_ADDED,
-                android.provider.MediaStore.MediaColumns.DATA
+                pathColumn
             )
-            val selection = "${android.provider.MediaStore.MediaColumns.DATA} LIKE ? OR " +
-                "${android.provider.MediaStore.MediaColumns.DATA} LIKE ?"
+            val selection = "$pathColumn LIKE ? OR $pathColumn LIKE ?"
             val args = arrayOf("%Screenshot%", "%screenshot%")
             val sort = "${android.provider.MediaStore.Images.Media.DATE_ADDED} DESC"
+            var newestImported = lastImported
+            var importedCount = 0
             contentResolver.query(uri, projection, selection, args, sort)?.use { cursor ->
-                if (!cursor.moveToFirst()) return
                 val dateIndex = cursor.getColumnIndexOrThrow(
                     android.provider.MediaStore.Images.Media.DATE_ADDED
                 )
                 val idIndex = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Images.Media._ID)
-                val dateAdded = cursor.getLong(dateIndex) * 1000L
-                if (dateAdded <= lastImported) return
-                val id = cursor.getLong(idIndex)
-                val imageUri = android.content.ContentUris.withAppendedId(uri, id)
-                if (saveClipboardImage(imageUri, showFeedback = false, forceImport = true)) {
-                    clipPrefs.edit().putLong("last_screenshot_import", dateAdded).apply()
+                var scanned = 0
+                while (cursor.moveToNext() && importedCount < 10 && scanned < 40) {
+                    scanned++
+                    val dateAdded = cursor.getLong(dateIndex) * 1000L
+                    if (dateAdded <= lastImported) break
+                    val id = cursor.getLong(idIndex)
+                    val imageUri = android.content.ContentUris.withAppendedId(uri, id)
+                    val saved = runCatching {
+                        saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
+                    }.getOrDefault(false)
+                    if (saved) importedCount++
+                    if (dateAdded > newestImported) newestImported = dateAdded
+                    // Advance per item so one unreadable file never blocks the rest.
+                    clipPrefs.edit().putLong("last_screenshot_import", newestImported).apply()
                 }
             }
         } catch (t: Throwable) { /* gallery unreadable: keep keyboard alive */ }
@@ -881,6 +926,31 @@ import java.io.FileOutputStream
             ).all { it == first }
         } catch (t: Throwable) { true }
     }
+
+    /**
+     * Display thumbnail loader: decodes a downsampled bitmap for the grid.
+     * Uniform (flat white/blank) bitmaps are returned as null so the tile
+     * shows the explicit broken placeholder instead of a white rectangle.
+     */
+    internal fun LiquidGlassImeService.decodeSampledBitmapForDisplay(
+        path: String,
+        reqW: Int,
+        reqH: Int
+    ): android.graphics.Bitmap? = runCatching {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= reqW && bounds.outHeight / (sample * 2) >= reqH) {
+            sample *= 2
+        }
+        val options = android.graphics.BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+        }
+        android.graphics.BitmapFactory.decodeFile(path, options)
+            ?.takeUnless { isUniformBitmap(it) }
+    }.getOrNull()
 
     /** Downsampled thumbnail loader for the clipboard image row. */
     internal fun LiquidGlassImeService.decodeSampledBitmap(path: String, reqW: Int, reqH: Int): android.graphics.Bitmap? = try {
@@ -921,16 +991,10 @@ import java.io.FileOutputStream
         var destination: File? = null
         return try {
             val mimeType = contentResolver.getType(source) ?: "image/jpeg"
-            if (!mimeType.startsWith("image/")) {
+            if (!ClipboardImagePolicy.isSupportedImageMime(mimeType)) {
                 throw IllegalArgumentException("الملف المحدد ليس صورة")
             }
-            val extension = when (mimeType.substringAfter('/').lowercase()) {
-                "jpeg", "jpg" -> ".jpg"
-                "png" -> ".png"
-                "webp" -> ".webp"
-                "gif" -> ".gif"
-                else -> ".img"
-            }
+            val extension = ClipboardImagePolicy.extensionForMime(mimeType)
             val directory = File(filesDir, "clipboard-images").apply { mkdirs() }
             val prefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
             val previousUri = prefs.getString("last_clipboard_image_uri", null)
@@ -939,24 +1003,35 @@ import java.io.FileOutputStream
             }
             val file = File(directory, "mozera_${System.currentTimeMillis()}$extension")
             destination = file
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            var totalBytes = 0L
             contentResolver.openInputStream(source)?.use { input ->
                 FileOutputStream(file).use { output ->
                     val buffer = ByteArray(8192)
-                    var totalBytes = 0L
                     while (true) {
                         val count = input.read(buffer)
                         if (count < 0) break
                         totalBytes += count
-                        if (totalBytes > 20L * 1024L * 1024L) {
+                        if (!ClipboardImagePolicy.isWithinSizeLimit(totalBytes)) {
                             throw IllegalStateException("حجم الصورة أكبر من الحد المسموح (20 ميجابايت)")
                         }
+                        digest.update(buffer, 0, count)
                         output.write(buffer, 0, count)
                     }
                 }
             } ?: throw IllegalStateException("تعذر قراءة الصورة المنسوخة")
             if (file.length() == 0L) throw IllegalStateException("ملف الصورة فارغ")
-            // Probe the saved pixels: a blank/flat source must never enter the
-            // grid (this is what produced the solid white tiles).
+            // Content digest: the same picture imported twice is stored once.
+            val hash = digest.digest().joinToString("") { "%02x".format(it) }
+            val dedupeKey = ClipboardImagePolicy.dedupeKey(file.length(), hash)
+            val hashes = (prefs.getStringSet("image_hashes", emptySet()) ?: emptySet()).toMutableSet()
+            if (dedupeKey in hashes && !forceImport) {
+                file.delete()
+                destination = null
+                return true
+            }
+            // Probe the saved pixels: a blank/unreadable source must never
+            // enter the grid (this produced the solid white tiles).
             val probe = decodeSampledBitmap(file.absolutePath, 96, 96)
             if (probe == null) {
                 file.delete()
@@ -964,14 +1039,17 @@ import java.io.FileOutputStream
             }
             val images = (prefs.getStringSet("images", emptySet()) ?: emptySet()).toMutableSet()
             images.add(file.name)
+            hashes.add(dedupeKey)
             val pinned = prefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
-            val excess = (images.size - 50).coerceAtLeast(0)
+            val excess = ClipboardImagePolicy.evictionCount(images.size, pinned.size)
             val removable = images.filterNot { it in pinned }.sorted().take(excess)
             removable.forEach { File(directory, it).delete(); images.remove(it) }
             prefs.edit()
                 .putStringSet("images", images)
+                .putStringSet("image_hashes", hashes)
                 .putString("last_clipboard_image_uri", source.toString())
-                                .apply()
+                .apply()
+            clipboardThumbnailCache.remove(file.name)
             clipboardChipActive = true
             clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
             clipboardChipImageName = file.name

@@ -113,3 +113,25 @@ and a Gboard Arabic screenshot: row1 ض ص ث ق ف غ ع ه خ ح ج, row2
 ش س ي ب ل ا ت ن م ك ط, row3 د ظ ز و ة ؤ ر ى ء ذ. KeyboardLanguagesTest
 row expectations updated (renamed to MatchesStandardArabic101Order).
 The English layout is untouched (not mirrored). Tests: full suite green.
+
+### 2026-12-24 — v29 (branch freebuff/mozera-repairs): user bugs A–H — code + JVM tests; device verification pending
+
+- A (autocorrect lag): root cause was synchronous main-thread dictionary scan
+  + lexicon sort at every word boundary and main-thread suggestion ranking.
+  Autocorrect now runs after the immediate boundary commit on a background
+  executor with state check; dictionary index stores pre-normalized entries,
+  exact-match set and correction LRU; suggestions/phrases are computed on a
+  background executor.
+- B (autocorrect control): CorrectionHistory restores the typed word on
+  immediate Backspace, records rejection into the personal lexicon; saved and
+  rejected words are never auto-replaced.
+- C (trailing space): SuggestionCommitPolicy appends exactly one space, no
+  duplicates, no space for clipboard/emoji/terminal punctuation.
+- D/H: PhraseStore (120+ Arabic, 120+ English curated phrases, partial-word
+  and multi-word matching) and confusion-weighted Arabic correction
+  («اطتر» → «أكثر/اكتر»).
+- F: multi-word names/phrases learned as one entry, manual multi-word add.
+- E: clipboard images — no startup deletion, explicit broken-tile placeholder,
+  thumbnail cache, hash dedupe, multi-select Android 13+ photo picker, decode
+  probe, new-screenshot batch import with RELATIVE_PATH, allowBackup=false.
+- Tests: 159/159 JVM green. NOT VERIFIED ON DEVICE.

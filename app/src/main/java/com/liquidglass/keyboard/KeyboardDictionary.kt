@@ -8,13 +8,20 @@ import java.util.concurrent.Executors
 /**
  * Prefix index for the bundled offline word lists.
  * Asset I/O and the 50k-word index build always run off the IME main thread.
+ *
+ * Perf (user bug A): the index now stores pre-normalized words and an exact
+ * match set, and [correctCached] keeps an LRU of results. A word that is
+ * already valid in the dictionary costs one hash lookup instead of a full
+ * edit-distance scan, and the first-letter buckets never re-normalize text.
  */
 object KeyboardDictionary {
+    private data class Entry(val original: String, val normalized: String)
+
     private data class Index(
-        val byFirstLetter: Map<Char, List<String>>,
-        val byFirstTwoLetters: Map<String, List<String>>,
-        val allWords: List<String>,
-        val byNormalizedLength: Map<Int, List<String>>
+        val byFirstLetter: Map<Char, List<Entry>>,
+        val byFirstTwoLetters: Map<String, List<Entry>>,
+        val normalizedSet: Set<String>,
+        val byNormalizedLength: Map<Int, List<Entry>>
     )
 
     @Volatile private var arabicIndex: Index? = null
@@ -23,6 +30,14 @@ object KeyboardDictionary {
         Thread(task, "MOZERA-Dictionary").apply { isDaemon = true }
     }
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val correctionCache: MutableMap<String, String> =
+        java.util.Collections.synchronizedMap(
+            object : java.util.LinkedHashMap<String, String>(128, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>): Boolean =
+                    size > 512
+            }
+        )
+    private const val NO_CORRECTION = ""
 
     fun completionsAsync(
         context: Context,
@@ -37,29 +52,26 @@ object KeyboardDictionary {
         }
         val appContext = context.applicationContext
         executor.execute {
-            val index = if (isArabic) {
-                arabicIndex ?: synchronized(this) {
-                    arabicIndex ?: load(appContext, "dictionary/ar_words.txt").also { arabicIndex = it }
-                }
-            } else {
-                englishIndex ?: synchronized(this) {
-                    englishIndex ?: load(appContext, "dictionary/en_words.txt").also { englishIndex = it }
-                }
-            }
+            val index = indexFor(appContext, isArabic)
             val bucket = if (normalizedPrefix.length == 1) {
                 index.byFirstLetter[normalizedPrefix.first()].orEmpty()
             } else {
                 index.byFirstTwoLetters[normalizedPrefix.take(2)].orEmpty()
             }
             val candidates = bucket.asSequence()
-                .filter { KeyboardTextNormalizer.normalize(it).startsWith(normalizedPrefix) && KeyboardTextNormalizer.normalize(it) != normalizedPrefix }
-                .distinctBy { KeyboardTextNormalizer.normalize(it) }
+                .filter { it.normalized.startsWith(normalizedPrefix) && it.normalized != normalizedPrefix }
+                .distinctBy { it.normalized }
                 .take(3)
+                .map { it.original }
                 .toList()
             mainHandler.post { onResult(candidates) }
         }
     }
 
+    /**
+     * Corrects [word] using the cached index. Safe to call off the main
+     * thread (the IME now calls it from a background executor).
+     */
     fun correctCached(
         word: String,
         isArabic: Boolean,
@@ -67,16 +79,31 @@ object KeyboardDictionary {
     ): String? {
         val index = if (isArabic) arabicIndex else englishIndex
         // Index still loading: NEVER fall back to filtering the whole offline
-        // list on the IME main thread — that freeze killed the keyboard the
-        // moment autocorrect was enabled (user: "الكيبورد بيموت مني").
+        // list on the IME main thread.
         if (index == null) return null
-        val normalizedLength = KeyboardTextNormalizer.normalize(word).length
-        val maxDistance = if (normalizedLength >= 8) 2 else 1
-        val dictionaryCandidates = (normalizedLength - maxDistance..normalizedLength + maxDistance)
+        val normalized = KeyboardTextNormalizer.normalize(word)
+        if (normalized.length < 3) return null
+        // Valid dictionary word: nothing to correct (O(1) fast path).
+        if (normalized in index.normalizedSet) return null
+        val personalNormalized = personalCandidates.map { it to KeyboardTextNormalizer.normalize(it) }
+        // A word/name the user deliberately saved (or rejected a correction
+        // for) is never overwritten automatically.
+        if (personalNormalized.any { it.second == normalized }) return null
+        if (personalNormalized.isNotEmpty()) {
+            val personal = AutocorrectEngine.bestCorrection(normalized, personalNormalized, isArabic)
+            if (personal != null) return personal
+        }
+        val maxDistance = if (normalized.length >= 8) 2 else 1
+        val cacheKey = (if (isArabic) "ar:" else "en:") + normalized
+        correctionCache[cacheKey]?.let { cached ->
+            return if (cached == NO_CORRECTION) null else cached
+        }
+        val pool = (normalized.length - maxDistance..normalized.length + maxDistance)
             .flatMap { index.byNormalizedLength[it].orEmpty() }
-        return AutocorrectEngine.correction(
-            word, dictionaryCandidates + personalCandidates, isArabic
-        )
+            .map { it.original to it.normalized }
+        val corrected = AutocorrectEngine.bestCorrection(normalized, pool, isArabic)
+        correctionCache[cacheKey] = corrected ?: NO_CORRECTION
+        return corrected
     }
 
     /** Warm both indexes off the main thread at service start. */
@@ -84,13 +111,20 @@ object KeyboardDictionary {
         val appContext = context.applicationContext
         executor.execute {
             runCatching {
-                if (arabicIndex == null) synchronized(this) {
-                    if (arabicIndex == null) arabicIndex = load(appContext, "dictionary/ar_words.txt")
-                }
-                if (englishIndex == null) synchronized(this) {
-                    if (englishIndex == null) englishIndex = load(appContext, "dictionary/en_words.txt")
-                }
+                indexFor(appContext, isArabic = true)
+                indexFor(appContext, isArabic = false)
             }
+        }
+    }
+
+    private fun indexFor(context: Context, isArabic: Boolean): Index {
+        if (isArabic) {
+            return arabicIndex ?: synchronized(this) {
+                arabicIndex ?: load(context, "dictionary/ar_words.txt").also { arabicIndex = it }
+            }
+        }
+        return englishIndex ?: synchronized(this) {
+            englishIndex ?: load(context, "dictionary/en_words.txt").also { englishIndex = it }
         }
     }
 
@@ -107,19 +141,23 @@ object KeyboardDictionary {
             SmartSuggestionEngine.offlineWords(assetPath.contains("ar_words"))
         }
 
-        val first = mutableMapOf<Char, MutableList<String>>()
-        val firstTwo = mutableMapOf<String, MutableList<String>>()
-        words.forEach { word ->
+        val entries = ArrayList<Entry>(words.size)
+        val first = HashMap<Char, MutableList<Entry>>()
+        val firstTwo = HashMap<String, MutableList<Entry>>()
+        val byLength = HashMap<Int, MutableList<Entry>>()
+        val normalizedSet = HashSet<String>(words.size * 2)
+        for (word in words) {
             val normalized = KeyboardTextNormalizer.normalize(word)
-            if (normalized.isNotEmpty()) {
-                first.getOrPut(normalized.first()) { mutableListOf() }.add(word)
-                if (normalized.length >= 2) {
-                    firstTwo.getOrPut(normalized.take(2)) { mutableListOf() }.add(word)
-                }
+            if (normalized.isEmpty()) continue
+            val entry = Entry(word, normalized)
+            entries.add(entry)
+            normalizedSet.add(normalized)
+            first.getOrPut(normalized.first()) { ArrayList() }.add(entry)
+            if (normalized.length >= 2) {
+                firstTwo.getOrPut(normalized.take(2)) { ArrayList() }.add(entry)
             }
+            byLength.getOrPut(normalized.length) { ArrayList() }.add(entry)
         }
-        val byLength = words.groupBy { KeyboardTextNormalizer.normalize(it).length }
-        return Index(first, firstTwo, words, byLength)
+        return Index(first, firstTwo, normalizedSet, byLength)
     }
-
 }

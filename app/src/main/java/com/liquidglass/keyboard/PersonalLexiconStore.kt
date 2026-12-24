@@ -31,17 +31,35 @@ internal object PersonalLexiconStore {
 
     fun learnCompletedToken(context: Context, token: String, allowPersonalData: Boolean, allowWords: Boolean = true) {
         val kind = PersonalLexiconPolicy.classify(token, allowPersonalData, allowWords) ?: return
+        storeEntry(context, token.trim(), kind)
+    }
+
+    /**
+     * Learns a trailing multi-word name/expression (e.g. «محمد عبد الرحيم»).
+     * Stored encrypted on-device like every other personal entry; suggested
+     * only after it has been typed twice.
+     */
+    fun learnCompletedPhrase(context: Context, phrase: String, allowWords: Boolean = true) {
+        if (!allowWords) return
+        val kind = PersonalLexiconPolicy.classifyManualEntry(phrase) ?: return
+        storeEntry(context, phrase.trim().replace(Regex("\\s+"), " "), kind)
+    }
+
+    private fun storeEntry(context: Context, key: String, kind: PersonalEntryKind) {
         val snapshot: MutableMap<String, PersonalEntry>
         synchronized(lock) {
             val entries = load(context)
-            val key = token.trim()
             val old = entries[key]
             entries[key] = PersonalEntry(key, kind, (old?.count ?: 0) + 1)
-            val trimmed = entries.values
-                .sortedWith(compareByDescending<PersonalEntry> { it.count }.thenBy { it.value.length })
-                .take(MAX_ENTRIES)
-                .associateBy { it.value }
-                .toMutableMap()
+            // Trimming sorts the whole map, so it only runs when the cap is
+            // actually exceeded — never on every word boundary (typing lag).
+            val trimmed = if (entries.size > MAX_ENTRIES) {
+                entries.values
+                    .sortedWith(compareByDescending<PersonalEntry> { it.count }.thenBy { it.value.length })
+                    .take(MAX_ENTRIES)
+                    .associateBy { it.value }
+                    .toMutableMap()
+            } else entries
             cached = trimmed
             snapshot = LinkedHashMap(trimmed)
         }
@@ -79,32 +97,83 @@ internal object PersonalLexiconStore {
     }
 
     /**
+     * Completions for the text before the cursor. Multi-word entries match
+     * the trailing typed words; single words match the last typed prefix.
+     * Returns (value, replaceLength) pairs where replaceLength is the number
+     * of typed characters the suggestion replaces.
+     */
+    fun completionsForContext(
+        context: Context,
+        textBeforeCursor: String,
+        limit: Int = 3
+    ): List<Pair<String, Int>> {
+        val trimmed = textBeforeCursor.trimEnd()
+        if (trimmed.isEmpty()) return emptyList()
+        val prefix = SmartSuggestionEngine.lastWordPrefix(trimmed)
+        val result = ArrayList<Pair<String, Int>>(limit.coerceIn(1, 5))
+        synchronized(lock) {
+            for (entry in load(context).values) {
+                if (!PersonalLexiconPolicy.shouldSuggest(entry)) continue
+                if (PersonalLexiconPolicy.isMultiWord(entry.value)) {
+                    val replace = PersonalLexiconPolicy.matchMultiWord(entry, trimmed)
+                    if (replace > 0) result.add(entry.value to replace)
+                    continue
+                }
+                if (PersonalLexiconPolicy.matchesPrefix(entry, prefix)) {
+                    result.add(entry.value to prefix.length)
+                }
+            }
+        }
+        return result
+            .distinctBy { KeyboardTextNormalizer.normalize(it.first) }
+            .sortedByDescending { (value, _) ->
+                synchronized(lock) { load(context)[value]?.count ?: 0 }
+            }
+            .take(limit.coerceIn(1, 5))
+    }
+
+    /**
      * Correction candidates near [word] (length ±2, ranked by personal
-     * frequency) WITHOUT sorting the whole lexicon — correction runs on the
-     * IME main thread at every word boundary.
+     * frequency) using a bounded top-k insert — never sorts the whole lexicon
+     * on the word-boundary correction path. Multi-word entries are skipped.
      */
     fun wordCandidatesNear(context: Context, word: String, limit: Int = 60): List<String> {
         if (word.isBlank()) return emptyList()
         val n = word.length
+        val bound = limit.coerceIn(1, 60)
         return synchronized(lock) {
-            load(context).values.asSequence()
-                .filter { it.kind == PersonalEntryKind.WORD && it.value != word }
-                .filter { kotlin.math.abs(it.value.length - n) <= 2 }
-                .sortedByDescending { it.count }
-                .take(limit)
-                .map { it.value }
-                .toList()
+            val best = ArrayList<PersonalEntry>(bound)
+            for (entry in load(context).values) {
+                if (entry.kind != PersonalEntryKind.WORD || entry.value == word) continue
+                if (entry.value.any { it.isWhitespace() }) continue
+                if (kotlin.math.abs(entry.value.length - n) > 2) continue
+                var inserted = entry.count >= 2
+                if (!inserted) continue
+                var position = best.size
+                for (i in best.indices) {
+                    if (entry.count > best[i].count) {
+                        position = i
+                        break
+                    }
+                }
+                best.add(position, entry)
+                if (best.size > bound) best.removeAt(best.size - 1)
+            }
+            best.map { it.value }
         }
     }
 
     fun addWord(context: Context, value: String): Boolean {
-        val word = value.trim()
-        if (PersonalLexiconPolicy.classify(word, allowPersonalData = false) != PersonalEntryKind.WORD) return false
+        val word = value.trim().replace(Regex("\\s+"), " ")
+        if (PersonalLexiconPolicy.classifyManualEntry(word) != PersonalEntryKind.WORD) return false
         synchronized(lock) {
             val entries = load(context)
             entries[word] = PersonalEntry(word, PersonalEntryKind.WORD, maxOf(2, entries[word]?.count ?: 0))
             cached = entries
-            persist(context, entries)
+            val snapshot = LinkedHashMap(entries)
+            persistExecutor.execute {
+                runCatching { persist(context, snapshot) }
+            }
         }
         return true
     }
