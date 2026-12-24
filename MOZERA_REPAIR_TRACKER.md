@@ -216,6 +216,14 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Build/lint/tests: testDebugUnitTest 237 tests / 0 failures; lintDebug 0 errors; compileDebugSources success; assembleDebug success.
 - NOT VERIFIED ON DEVICE (Honor 400 Pro not available in the workspace).
 
+### 2026-12-24 — v35.4 (branch freebuff/mozera-repairs): final clipboard reliability corrections — JVM tests; device pending
+
+- Safe Bitmap validation: null-first, isRecycled before dimensions, exception-safe, dimensions check; white/low-variation preserved. Applied in ClipboardThumbnailDecodePolicy + panel + chip.
+- Unified insertion: single shared implementation `insertClipboardImage(File)`; `insertClipboardImage(String)` delegates. Consistent sensitive/api/existence/readability/MIME/editor-support/atomic/cleanup.
+- Screenshot retention: no abandon after 3 attempts; no lossy eviction; failed set persisted fully (StringSet); retry independent of cursor; deterministic (ms,id) ordering; budgets preserve pending.
+- Tests: 274 JVM tests, 0 failures. Real Bitmap tests require instrumentation/Robolectric (not available) — policy-only tests document this limitation.
+- Android integration tests: none performed (no emulator). Physical device: none.
+
 ### 2026-12-24 — v35.3 (branch freebuff/mozera-repairs): critical corrections to screenshot retry + thumbnail consistency — JVM tests; device pending
 
 - Screenshot retry: two-phase flow (retry failed items independently, then scan new). Failed entries encoded "ms:id:attempts"; abandoned after 3 attempts; deterministic overflow eviction (most attempts, then smallest ms/id); no random discard; cursor advances only on success; budgets bounded; per-item persist. Tested: 274 JVM tests.

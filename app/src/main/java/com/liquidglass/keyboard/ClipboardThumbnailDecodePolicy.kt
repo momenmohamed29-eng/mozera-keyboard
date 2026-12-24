@@ -3,18 +3,26 @@ package com.liquidglass.keyboard
 /**
  * Pure rules for deciding whether a decoded clipboard thumbnail is usable.
  *
- * A bitmap is usable when decoding succeeded and produced a non-recycled
- * bitmap with positive dimensions. Visual simplicity (low variation, flat
- * colours, including all-white images) is NOT a failure: legitimate
- * screenshots and icons can be visually simple, so such images are preserved.
- * `isUniformBitmap` is intentionally NOT used here.
+ * Validation is ordered so that a recycled Bitmap is never dereferenced for
+ * its dimensions: null is checked first, then isRecycled, then dimensions.
+ * All access is exception-safe. Visual simplicity (low variation, flat
+ * colours, including all-white images) is NOT a failure.
  */
 object ClipboardThumbnailDecodePolicy {
-    fun isValid(width: Int, height: Int, recycled: Boolean): Boolean =
-        !recycled && width > 0 && height > 0
+    fun isValid(width: Int, height: Int, recycled: Boolean): Boolean {
+        if (recycled) return false
+        return width > 0 && height > 0
+    }
 
-    fun isValid(bitmap: android.graphics.Bitmap?): Boolean =
-        bitmap != null && isValid(bitmap.width, bitmap.height, bitmap.isRecycled)
+    fun isValid(bitmap: android.graphics.Bitmap?): Boolean {
+        if (bitmap == null) return false
+        return try {
+            if (bitmap.isRecycled) return false
+            isValid(bitmap.width, bitmap.height, false)
+        } catch (t: Throwable) {
+            false
+        }
+    }
 
     fun isStaleBinding(tileTag: Any?, requestedFileName: String): Boolean =
         ClipboardThumbnailCachePolicy.isStaleTileTag(tileTag, requestedFileName)

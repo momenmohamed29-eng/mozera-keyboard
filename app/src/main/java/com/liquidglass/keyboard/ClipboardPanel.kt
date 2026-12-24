@@ -1033,23 +1033,16 @@ import java.io.FileOutputStream
                 val entry = ScreenshotImportPolicy.failedEntry(ms, id, attempts)
                 // remove any older entry for same item
                 failedSet.removeAll { ScreenshotImportPolicy.parseFailedEntry(it)?.let { t -> t.first == ms && t.second == id } == true }
-                val cand = ScreenshotImportPolicy.overflowCandidate(failedSet + entry)
-                if (cand != null && cand != entry) failedSet.remove(cand)
                 failedSet.add(entry)
             }
 
             // Phase 1: retry previously failed items independently of cursor.
             val retryList = failedSet.mapNotNull { ScreenshotImportPolicy.parseFailedEntry(it) }
-                .sortedBy { it.first } // deterministic
+                .sortedWith(compareBy({ it.first }, { it.second })) // deterministic by (ms, id)
             var retried = 0
             for ((ms, id, attempts) in retryList) {
                 if (!ScreenshotImportPolicy.withinRetryBudget(retried) ||
                     !ScreenshotImportPolicy.withinImportBudget(importedCount)) break
-                if (ScreenshotImportPolicy.shouldAbandon(attempts)) {
-                    failedSet.remove(ScreenshotImportPolicy.failedEntry(ms, id, attempts))
-                    persist()
-                    continue
-                }
                 val imageUri = android.content.ContentUris.withAppendedId(uri, id)
                 val saved = runCatching {
                     saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
@@ -1162,10 +1155,25 @@ import java.io.FileOutputStream
         )
     } catch (t: Throwable) { null }
 
-    /** Insert a stored clipboard image into the focused field (FileProvider URI + commitContent). */
+    /** Shared implementation for both insertion overloads. */
     internal fun LiquidGlassImeService.insertClipboardImage(file: java.io.File): Boolean {
         if (isSensitiveEditor()) {
             showToolbarMessage("إدراج الصور متوقف داخل الحقول الحساسة.")
+            return false
+        }
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.N_MR1) {
+            showToolbarMessage("إدراج الصور يحتاج Android 7.1 أو أحدث.")
+            return false
+        }
+        if (!file.exists() || !file.canRead() || file.length() <= 0L) {
+            showToolbarMessage("ملف الصورة لم يعد موجودًا. أعد إضافته إلى الحافظة.")
+            return false
+        }
+        val supported = currentInputEditorInfo?.contentMimeTypes?.any {
+            it == "image/*" || it.startsWith("image/")
+        } == true
+        if (!supported) {
+            showToolbarMessage("التطبيق المفتوح لا يدعم استقبال الصور من لوحة المفاتيح.")
             return false
         }
         if (file.name.isBlank() || !clipboardImageInserting.add(file.name)) {
@@ -1176,20 +1184,27 @@ import java.io.FileOutputStream
             val uri = androidx.core.content.FileProvider.getUriForFile(
                 this, "$packageName.fileprovider", file
             )
-            val mime = android.webkit.MimeTypeMap.getSingleton()
-                .getMimeTypeFromExtension(file.extension.lowercase()) ?: "image/*"
+            val extMime = android.webkit.MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(file.extension.lowercase())
+            val mime = if (extMime != null && extMime.startsWith("image/")) extMime else when (file.extension.lowercase()) {
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                "gif" -> "image/gif"
+                "jpg", "jpeg" -> "image/jpeg"
+                else -> "image/*"
+            }
             val info = android.view.inputmethod.InputContentInfo(
-                uri, android.content.ClipDescription("image", arrayOf(mime)), null
+                uri, android.content.ClipDescription("MOZERA clipboard image", arrayOf(mime)), null
             )
             val flags = android.view.inputmethod.InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION
             val inserted = currentInputConnection?.commitContent(info, flags, null) == true
             if (inserted) {
                 clipboardChipActive = false
                 clipboardChipImageName = null
-            } else showToolbarMessage("التطبيق لا يدعم إدراج الصور مباشرة.")
+            } else showToolbarMessage("التطبيق رفض إدراج الصورة.")
             return inserted
         } catch (t: Throwable) {
-            showToolbarMessage("تعذر إدراج الصورة.")
+            showToolbarMessage("تعذر إدراج الصورة: " + (t.localizedMessage ?: "خطأ غير معروف"))
             return false
         } finally {
             clipboardImageInserting.remove(file.name)
@@ -1280,54 +1295,8 @@ import java.io.FileOutputStream
     }
 
     internal fun LiquidGlassImeService.insertClipboardImage(fileName: String): Boolean {
-        if (isSensitiveEditor()) {
-            showToolbarMessage("إدراج الصور متوقف داخل الحقول الحساسة.")
-            return false
-        }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) {
-            showToolbarMessage("إدراج الصور يحتاج Android 7.1 أو أحدث.")
-            return false
-        }
         val imageFile = File(File(filesDir, "clipboard-images"), fileName)
-        if (!imageFile.exists()) {
-            showToolbarMessage("ملف الصورة لم يعد موجودًا. أعد إضافته إلى الحافظة.")
-            return false
-        }
-        val supported = currentInputEditorInfo?.contentMimeTypes?.any {
-            it == "image/*" || it.startsWith("image/")
-        } == true
-        if (!supported) {
-            showToolbarMessage("التطبيق المفتوح لا يدعم استقبال الصور من لوحة المفاتيح.")
-            return false
-        }
-        if (fileName.isBlank() || !clipboardImageInserting.add(fileName)) {
-            showToolbarMessage("جاري إدراج الصورة…")
-            return false
-        }
-        try {
-            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", imageFile)
-            val mimeType = when (imageFile.extension.lowercase()) {
-                "png" -> "image/png"
-                "webp" -> "image/webp"
-                "gif" -> "image/gif"
-                "jpg", "jpeg" -> "image/jpeg"
-                else -> "image/*"
-            }
-            val description = ClipDescription("MOZERA clipboard image", arrayOf(mimeType))
-            val content = InputContentInfo(uri, description, null)
-            val accepted = currentInputConnection?.commitContent(
-                content,
-                InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
-                Bundle()
-            ) == true
-            if (!accepted) showToolbarMessage("التطبيق رفض إدراج الصورة.")
-            return accepted
-        } catch (error: Exception) {
-            showToolbarMessage("تعذر إدراج الصورة: " + (error.localizedMessage ?: "خطأ غير معروف"))
-            return false
-        } finally {
-            clipboardImageInserting.remove(fileName)
-        }
+        return insertClipboardImage(imageFile)
     }
 
     /**
