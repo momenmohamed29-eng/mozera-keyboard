@@ -469,20 +469,24 @@ class LiquidGlassImeService : InputMethodService() {
         val suggestionScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
+            clipToPadding = false
+            clipChildren = false
             visibility = View.GONE
         }
         val suggestions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(4), dp(3), dp(4), dp(3))
+            clipToPadding = false
+            clipChildren = false
+            setPadding(dp(4), dp(2), dp(4), dp(2))
         }
         // Explicit X to hide the clipboard suggestion (review note 3). Lives
         // next to the first slot and is visible only with a clipboard chip.
         val dismissChip = makeActionButton("✕") { dismissClipboardSuggestion() }.apply {
             visibility = View.GONE
-            textSize = 11f
+            textSize = 12f
             contentDescription = "إخفاء اقتراح الحافظة"
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(8), dp(7), dp(8), dp(7))
             maxLines = 1
             includeFontPadding = false
             gravity = Gravity.CENTER
@@ -495,15 +499,41 @@ class LiquidGlassImeService : InputMethodService() {
         repeat(4) {
             val chip = makeActionButton("") { }
             chip.visibility = View.GONE
-            chip.textSize = 14f
-            chip.setPadding(dp(10), dp(6), dp(10), dp(6))
+            // Real glass pill for the suggestion chip: a layered gradient on
+            // every device plus the Honor liquid-glass material (refraction)
+            // on MagicOS. The fill is visible enough that the chip never reads
+            // as plain text on a transparent strip.
+            chip.background = if (HonorGlassBridge.isAvailable()) {
+                android.graphics.drawable.StateListDrawable().apply {
+                    val radius = dp(16).toFloat()
+                    val normal = android.graphics.drawable.GradientDrawable().apply {
+                        cornerRadius = radius
+                        setColor(android.graphics.Color.argb(0x18, 0xFF, 0xFF, 0xFF))
+                        setStroke(dp(1), android.graphics.Color.argb(0x44, 0xFF, 0xFF, 0xFF))
+                    }
+                    val pressed = android.graphics.drawable.GradientDrawable().apply {
+                        cornerRadius = radius
+                        setColor(android.graphics.Color.argb(0x34, 0xFF, 0xFF, 0xFF))
+                        setStroke(dp(1), android.graphics.Color.argb(0x78, 0xFF, 0xFF, 0xFF))
+                    }
+                    addState(intArrayOf(android.R.attr.state_pressed), pressed)
+                    addState(intArrayOf(), normal)
+                }
+            } else {
+                GlassMaterial.surfaceStateDrawable(this@LiquidGlassImeService, 16, true)
+            }
+            HonorGlassBridge.applyKeyMaterial(chip, 16)
+            chip.elevation = dp(2).toFloat()
+            chip.textSize = 15.5f
+            chip.setTextColor(getColor(R.color.mozera_text_primary))
+            chip.setPadding(dp(12), dp(8), dp(12), dp(8))
             // One line, ellipsized, tall enough box — the strip must never
             // clip glyphs again ("نصه بس اللي ظاهر").
             chip.maxLines = 1
             chip.ellipsize = android.text.TextUtils.TruncateAt.END
             chip.includeFontPadding = false
             chip.gravity = Gravity.CENTER
-            suggestions.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply { leftMargin = dp(3); rightMargin = dp(3) })
+            suggestions.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)).apply { leftMargin = dp(3); rightMargin = dp(3) })
             suggestionViews.add(chip)
         }
         suggestionScroll.addView(suggestions)
@@ -513,7 +543,7 @@ class LiquidGlassImeService : InputMethodService() {
         // في النص ما بين شريط التول بار"). A separate row changed the keyboard
         // height on every panel toggle → the up/down jumping + translation
         // flicker he reported. The bar height is fixed → zero movement.
-        topBar.addView(suggestionScroll, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+        topBar.addView(suggestionScroll, LinearLayout.LayoutParams(0, dp(50), 1f).apply {
             leftMargin = dp(4)
             rightMargin = dp(4)
         })
@@ -1581,10 +1611,10 @@ class LiquidGlassImeService : InputMethodService() {
             chip.visibility = if (suggestion == null) View.GONE else View.VISIBLE
             if (index == mainIndex) {
                 chip.typeface = android.graphics.Typeface.DEFAULT_BOLD
-                chip.textSize = 16f
+                chip.textSize = 17f
             } else {
                 chip.typeface = android.graphics.Typeface.DEFAULT
-                chip.textSize = 14.5f
+                chip.textSize = 15.5f
             }
             // Lightweight tactile feedback on suggestion selection (user §6B).
             chip.setOnTouchListener { view, event ->
