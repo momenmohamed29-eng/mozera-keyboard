@@ -247,9 +247,9 @@ internal object HonorGlassBridge {
                 .invoke(m, rectShape(radiusDp))
             val blur = blurClass!!.getConstructor().newInstance()
             blurClass!!.getMethod("setRadius", Float::class.javaPrimitiveType)
-                .invoke(blur, (1f + 6f * 0.6f) * 0.25f)
-            blurClass!!.getMethod("setScale", Float::class.javaPrimitiveType).invoke(blur, 0.25f)
-            blurClass!!.getMethod("setSaturation", Float::class.javaPrimitiveType).invoke(blur, 1.1f)
+                .invoke(blur, (1f + 6f * 0.9f) * 0.25f)
+            blurClass!!.getMethod("setScale", Float::class.javaPrimitiveType).invoke(blur, 0.3f)
+            blurClass!!.getMethod("setSaturation", Float::class.javaPrimitiveType).invoke(blur, 1.25f)
             blurClass!!.getMethod("setSigma", Float::class.javaPrimitiveType).invoke(blur, 2f)
             blurClass!!.getMethod("setBlurMode", Int::class.javaPrimitiveType).invoke(blur, 2)
             val tint = 0.5f
@@ -261,10 +261,10 @@ internal object HonorGlassBridge {
             val lift = if (lifted) 0x5c else 0x34
             glassClass!!.getMethod("setMaskColor", Int::class.javaPrimitiveType)
                 .invoke(glass, (lift shl 24) or 0xffffff)
-            glassClass!!.getMethod("setRefraction", Float::class.javaPrimitiveType).invoke(glass, 0.3f)
-            glassClass!!.getMethod("setThickness", Float::class.javaPrimitiveType).invoke(glass, 0.58f)
-            glassClass!!.getMethod("setDepth", Float::class.javaPrimitiveType).invoke(glass, 0.53f)
-            glassClass!!.getMethod("setDispersion", Float::class.javaPrimitiveType).invoke(glass, 0.15f)
+            glassClass!!.getMethod("setRefraction", Float::class.javaPrimitiveType).invoke(glass, 0.38f)
+            glassClass!!.getMethod("setThickness", Float::class.javaPrimitiveType).invoke(glass, 0.65f)
+            glassClass!!.getMethod("setDepth", Float::class.javaPrimitiveType).invoke(glass, 0.6f)
+            glassClass!!.getMethod("setDispersion", Float::class.javaPrimitiveType).invoke(glass, 0.2f)
             materialClass!!.getMethod("setGlassParamEx", glassClass).invoke(m, glass)
             setMaterial!!.invoke(null, view, m, newOpt())
             cachedKey = m

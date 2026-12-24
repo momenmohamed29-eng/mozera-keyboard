@@ -53,11 +53,45 @@ internal object PersonalLexiconStore {
     fun completions(context: Context, prefix: String, limit: Int = 3): List<String> {
         if (prefix.isBlank()) return emptyList()
         return synchronized(lock) {
+            // Single pass + bounded select: a full sortedWith over the whole
+            // lexicon on every keystroke was typing lag (user: "الكتابة
+            // سيئة للغاية"). Keep only the best [limit] as we scan.
+            val best = ArrayList<PersonalEntry>(limit.coerceIn(1, 5))
+            for (entry in load(context).values) {
+                if (!PersonalLexiconPolicy.shouldSuggest(entry)) continue
+                if (!PersonalLexiconPolicy.matchesPrefix(entry, prefix)) continue
+                var inserted = false
+                for (i in best.indices) {
+                    val incumbent = best[i]
+                    if (entry.count > incumbent.count ||
+                        (entry.count == incumbent.count && entry.value.length < incumbent.value.length)
+                    ) {
+                        best.add(i, entry)
+                        inserted = true
+                        break
+                    }
+                }
+                if (!inserted && best.size < limit.coerceIn(1, 5)) best.add(entry)
+                if (best.size > limit.coerceIn(1, 5)) best.removeAt(best.size - 1)
+            }
+            best.map { it.value }
+        }
+    }
+
+    /**
+     * Correction candidates near [word] (length ±2, ranked by personal
+     * frequency) WITHOUT sorting the whole lexicon — correction runs on the
+     * IME main thread at every word boundary.
+     */
+    fun wordCandidatesNear(context: Context, word: String, limit: Int = 60): List<String> {
+        if (word.isBlank()) return emptyList()
+        val n = word.length
+        return synchronized(lock) {
             load(context).values.asSequence()
-                .filter { PersonalLexiconPolicy.shouldSuggest(it) }
-                .filter { PersonalLexiconPolicy.matchesPrefix(it, prefix) }
-                .sortedWith(compareByDescending<PersonalEntry> { it.count }.thenBy { it.value.length })
-                .take(limit.coerceIn(1, 5))
+                .filter { it.kind == PersonalEntryKind.WORD && it.value != word }
+                .filter { kotlin.math.abs(it.value.length - n) <= 2 }
+                .sortedByDescending { it.count }
+                .take(limit)
                 .map { it.value }
                 .toList()
         }

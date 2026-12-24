@@ -57,7 +57,7 @@ internal object GlassMaterial {
         val baseAlphas = when {
             pressed -> intArrayOf(0x68, 0x42, 0x28)
             utility -> intArrayOf(0x38, 0x24, 0x12)
-            else -> intArrayOf(0x28, 0x18, 0x0E)
+            else -> intArrayOf(0x38, 0x22, 0x12)
         }
         val fallbackBase = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
@@ -67,7 +67,7 @@ internal object GlassMaterial {
             val rimAlpha = when {
                 pressed -> 0xD8
                 utility -> 0x70
-                else -> 0x52
+                else -> 0x66
             }
             setStroke(dp(context, 1), color(context, Color.argb(rimAlpha, 255, 255, 255)))
         }
@@ -75,7 +75,7 @@ internal object GlassMaterial {
         val reflection = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(
-                color(context, Color.argb(if (pressed) 0x58 else 0x42, 255, 255, 255)),
+                color(context, Color.argb(if (pressed) 0x66 else 0x54, 255, 255, 255)),
                 color(context, Color.argb(0x18, 255, 255, 255)),
                 color(context, Color.TRANSPARENT)
             )

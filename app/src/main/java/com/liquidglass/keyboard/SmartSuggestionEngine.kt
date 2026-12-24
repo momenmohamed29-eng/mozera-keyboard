@@ -193,7 +193,7 @@ object SmartSuggestionEngine {
      */
     // Expanded offline starter lexicons. A separately licensed frequency pack is
     // still needed for full-scale vocabulary coverage and ranking.
-    private val arabicWords = """
+    private val arabicWords: List<String> = """
         الله الحمد صباح مساء الخير النور الفل الورد عامل إزيك أخبارك تمام كويس جميل حلو شكرا شكرًا
         متشكر العفو معلش آسف ممكن سمحت حاضر أكيد طبعا خلاص إن شاء الله بإذن الله ربنا يكرمك يخليك
         يوفقك يسهل يبارك يفرحك معاك معايا أنا انت أنت انتي إنتي احنا إحنا هو هي هما هم ده دي دول
@@ -211,7 +211,7 @@ object SmartSuggestionEngine {
         تعبان فرحان قلقان متضايق مستني منتظر جاهز الحمد لله شكرا ليك شكرا جدا ولا يهمك حصل خير
     """.trimIndent().split(Regex("\\s+")).distinct()
 
-    private val englishWords = """
+    private val englishWords: List<String> = """
         hello hi thanks thank please sorry welcome morning evening night today tomorrow yesterday
         good great amazing awesome nice happy better best beautiful wonderful congratulations appreciate
         understand definitely probably actually exactly hopefully interesting together friend family
@@ -489,6 +489,18 @@ object SmartSuggestionEngine {
         englishWords.groupBy { KeyboardTextNormalizer.normalize(it).firstOrNull() ?: ' ' }
     }
 
+    /** Eagerly touch every lazy table so the first keystroke never pays
+     *  the groupBy/map-build cost on the IME main thread (typing lag). */
+    fun warmUp() {
+        arabicWords.size; englishWords.size
+        arabicByFirst.size; englishByFirst.size
+        arabicPhrases.size; englishPhrases.size
+        arabicNextWords.size; englishNextWords.size
+        arabicNextSeed.size; englishNextSeed.size
+        bigramSeed.size
+        arabic.size; english.size
+    }
+
     fun suggest(
         textBeforeCursor: String,
         isArabic: Boolean,
@@ -539,7 +551,7 @@ object SmartSuggestionEngine {
         val completions = (dictionaryCandidates.asSequence() + fallbackWords.asSequence())
             .filter { KeyboardTextNormalizer.normalize(it).startsWith(normalizedLastWord) && KeyboardTextNormalizer.normalize(it) != normalizedLastWord }
             .distinctBy { KeyboardTextNormalizer.normalize(it) }
-            .take(3)
+            .take(4)
             .map { KeyboardSuggestion(it, lastWord.length) }
             .toList()
 
@@ -548,9 +560,14 @@ object SmartSuggestionEngine {
         fun addWord(s: KeyboardSuggestion): Boolean =
             used.add(KeyboardTextNormalizer.normalize(s.text)) && result.add(s)
 
-        // Gboard leads the strip with the correction when the typed word is a
-        // clear typo of exactly one dictionary word (AutocorrectEngine rules).
-        if (completions.size < 3 && normalizedLastWord.length >= 3) {
+        // Gboard ALWAYS leads with the correction for a wrong typed word —
+        // even when prefix completions already fill the row (user: typing
+        // "عبيك" must show "عليك" next to it, autocorrect on or off).
+        var correctionShown = false
+        // Corrections target the word being TYPED. After a space the strip is
+        // pure next-word prediction — never a re-correction of the previous
+        // word (test contract + Gboard behavior).
+        if (normalizedLastWord.length >= 3 && !isAfterSpace) {
             val firstChar = normalizedLastWord.firstOrNull()
             val pool = ((if (isArabic) arabicByFirst else englishByFirst)[firstChar].orEmpty())
                 .asSequence()
@@ -559,11 +576,14 @@ object SmartSuggestionEngine {
                     kotlin.math.abs(n.length - normalizedLastWord.length) <= 2
                 }
                 .take(600) + dictionaryCandidates
-            AutocorrectEngine.correction(lastWord, pool.toList(), isArabic)?.let { fixed ->
-                if (KeyboardTextNormalizer.normalize(fixed) != normalizedLastWord) {
-                    addWord(KeyboardSuggestion(fixed, lastWord.length))
+            AutocorrectEngine.correctionCandidates(lastWord, pool.toList(), isArabic, limit = 1)
+                .firstOrNull()
+                ?.let { fixed ->
+                    if (KeyboardTextNormalizer.normalize(fixed) != normalizedLastWord) {
+                        addWord(KeyboardSuggestion(fixed, lastWord.length))
+                        correctionShown = true
+                    }
                 }
-            }
         }
 
         // Context first (Gboard's ranking): the word after the PRECEDING
@@ -576,19 +596,27 @@ object SmartSuggestionEngine {
         if (prevNorm.isNotEmpty()) {
             nextWordsFor(isArabic, prevNorm).forEach { next ->
                 val norm = KeyboardTextNormalizer.normalize(next)
-                if (result.size < 3 && norm.startsWith(normalizedLastWord) && norm != normalizedLastWord) {
+                if (result.size < 4 && norm.startsWith(normalizedLastWord) && norm != normalizedLastWord) {
                     addWord(KeyboardSuggestion(next, lastWord.length))
                 }
             }
         }
 
-        completions.forEach { if (result.size < 3) addWord(it) }
+        completions.forEach { if (result.size < 4) addWord(it) }
+
+        // The typed word itself, right beside its correction (Gboard): the
+        // user chooses — keep mine or take the fix.
+        if (correctionShown && result.size < 4 &&
+            result.none { KeyboardTextNormalizer.normalize(it.text) == normalizedLastWord }
+        ) {
+            addWord(KeyboardSuggestion(lastWord, 0))
+        }
 
         // Short row? Pad with the next word after the PRECEDING word — the
-        // same context Gboard uses — so all three chips stay useful.
-        if (result.size < 3 && prevNorm.isNotEmpty()) {
+        // same context Gboard uses — so every chip stays useful.
+        if (result.size < 4 && prevNorm.isNotEmpty()) {
             nextWordsFor(isArabic, prevNorm).forEach { next ->
-                if (result.size < 3) addWord(KeyboardSuggestion(next, 0))
+                if (result.size < 4) addWord(KeyboardSuggestion(next, 0))
             }
         }
         return mergeEmoji(result, lastWord, isArabic)

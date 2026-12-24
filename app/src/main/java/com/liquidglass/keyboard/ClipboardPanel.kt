@@ -100,6 +100,9 @@ import java.io.FileOutputStream
         }
         val updated = ClipboardHistoryCodec.mergeLatest(captured, previous, limit = 30)
         prefs.edit().putString("text_history_v2", ClipboardHistoryCodec.encode(updated)).apply()
+        clipboardChipActive = true
+        clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
+        clipboardChipImageName = null
         if (isClipboardPanelVisible) {
             needsInputViewRefresh = true
             handler.post {
@@ -127,6 +130,16 @@ import java.io.FileOutputStream
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setPadding(dp(3), dp(7), dp(3), dp(3))
         }
+        fun iconBtn(res: Int, desc: String, highlighted: Boolean = false, onClick: () -> Unit): ImageView =
+            ImageView(this).apply {
+                setImageResource(res)
+                imageTintList = android.content.res.ColorStateList.valueOf(
+                    getColor(if (highlighted) R.color.mozera_accent_soft else R.color.mozera_text_secondary)
+                )
+                setPadding(dp(7), dp(7), dp(7), dp(7))
+                contentDescription = desc
+                setOnClickListener { vibrateKey(); onClick() }
+            }
         fun mini(glyph: String, desc: String = glyph, onClick: () -> Unit): TextView =
             makeActionButton(glyph) { onClick() }.apply {
                 contentDescription = desc
@@ -146,29 +159,40 @@ import java.io.FileOutputStream
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        // Back to the keyboard (user: "مفيش زرار فوق الشمال ارجع منه") +
+        // Keyboard Pro's thin outline icon set — never text glyphs.
+        header.addView(mini("←", "رجوع إلى الكيبورد", onClick =  {
+            isClipboardPanelVisible = false
+            clipboardSearchQuery = null
+            setInputView(onCreateInputView())
+        }), LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(2) })
         header.addView(TextView(this).apply {
             text = "الحافظة"
             setTextColor(getColor(R.color.mozera_text_primary))
             textSize = 14f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         }, LinearLayout.LayoutParams(0, dp(36), 1f))
-        header.addView(mini("⌕", "البحث في الحافظة", onClick =  {
+        header.addView(makeIconActionButton(R.drawable.ic_clip_search, "البحث في الحافظة") {
             clipboardSearchQuery = if (clipboardSearchQuery == null) "" else null
             clipboardPendingMove = null
             setInputView(onCreateInputView())
-        }), LinearLayout.LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(3) })
-        header.addView(mini(if (clipboardSortNewest) "⇅" else "⇵", "ترتيب العناصر", onClick =  {
+        }, LinearLayout.LayoutParams(dp(38), dp(36)).apply { rightMargin = dp(2) })
+        header.addView(makeIconActionButton(
+            R.drawable.ic_clip_sort,
+            if (clipboardSortNewest) "الأحدث أولاً" else "الأقدم أولاً"
+        ) {
             clipboardSortNewest = !clipboardSortNewest
             setInputView(onCreateInputView())
-        }), LinearLayout.LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(3) })
-        header.addView(mini("▤", "المجلدات", onClick =  {
+        }, LinearLayout.LayoutParams(dp(38), dp(36)).apply { rightMargin = dp(2) })
+        header.addView(makeIconActionButton(R.drawable.ic_clip_folders, "المجلدات") {
             clipboardManageFolders = !clipboardManageFolders
             clipboardAddingFolder = false
             setInputView(onCreateInputView())
-        }), LinearLayout.LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(3) })
-        header.addView(mini(if (clipboardClearArmed) "تأكيد؟" else "🗑", "مسح النسخ الحديثة", onClick =  {
+        }, LinearLayout.LayoutParams(dp(38), dp(36)).apply { rightMargin = dp(2) })
+        header.addView(makeIconActionButton(R.drawable.ic_clip_delete, "مسح النسخ الحديثة") {
             if (!clipboardClearArmed) {
                 clipboardClearArmed = true
+                showToolbarMessage("اضغط مرة أخرى لتأكيد مسح النسخ الحديثة.")
                 setInputView(onCreateInputView())
             } else {
                 val historyPrefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
@@ -177,7 +201,7 @@ import java.io.FileOutputStream
                 showToolbarMessage("تم مسح النسخ الحديثة. المحفوظة كما هي.")
                 setInputView(onCreateInputView())
             }
-        }), LinearLayout.LayoutParams(if (clipboardClearArmed) dp(64) else dp(34), dp(34)))
+        }, LinearLayout.LayoutParams(dp(38), dp(36)))
         panel.addView(header)
 
         // ---------- inline search (no dialogs — AlertDialog never opens in IME) ----------
@@ -347,14 +371,14 @@ import java.io.FileOutputStream
                 gravity = Gravity.END
                 setPadding(0, dp(3), 0, dp(6))
             }
-            actions.addView(mini("📌 حفظ", onClick =  {
+            actions.addView(iconBtn(R.drawable.ic_clip_pin, "حفظ في المحفوظة", onClick =  {
                 val items = (snippetPrefs.getStringSet("items", emptySet()) ?: emptySet()).toMutableSet()
                 items.add(currentClip.take(4000))
                 snippetPrefs.edit().putStringSet("items", items).apply()
                 ensureSnippetFolder(currentClip.take(4000))
                 showToolbarMessage("تم حفظ النص في المحفوظة.")
                 setInputView(onCreateInputView())
-            }))
+            }), LinearLayout.LayoutParams(dp(32), dp(32)))
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(body)
@@ -386,21 +410,21 @@ import java.io.FileOutputStream
                 gravity = Gravity.END
                 setPadding(0, dp(3), 0, dp(6))
             }
-            actions.addView(mini("📌 حفظ", onClick =  {
+            actions.addView(iconBtn(R.drawable.ic_clip_pin, "حفظ في المحفوظة", onClick =  {
                 val items = (snippetPrefs.getStringSet("items", emptySet()) ?: emptySet()).toMutableSet()
                 items.add(entry)
                 snippetPrefs.edit().putStringSet("items", items).apply()
                 ensureSnippetFolder(entry)
                 showToolbarMessage("تم حفظ النص في المحفوظة.")
                 setInputView(onCreateInputView())
-            }))
-            actions.addView(mini("🗑", onClick =  {
+            }), LinearLayout.LayoutParams(dp(32), dp(32)))
+            actions.addView(iconBtn(R.drawable.ic_clip_delete, "إزالة من النسخ الحديثة", onClick =  {
                 val kept = historyAll.filterNot { it == entry }
                 historyPrefs.edit()
                     .putString("text_history_v2", ClipboardHistoryCodec.encode(kept))
                     .apply()
                 setInputView(onCreateInputView())
-            }))
+            }), LinearLayout.LayoutParams(dp(32), dp(32)))
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(body)
@@ -439,14 +463,16 @@ import java.io.FileOutputStream
                     val thumb = ImageView(this).apply {
                         scaleType = ImageView.ScaleType.FIT_CENTER
                         setPadding(dp(12), dp(12), dp(12), dp(12))
+                        // Opaque dark plate: the old translucent fill over the
+                        // light glass key drawable rendered as a WHITE square.
                         background = GradientDrawable().apply {
                             cornerRadius = dp(9).toFloat()
-                            setColor(Color.argb(0x30, 0x10, 0x12, 0x18))
-                            setStroke(dp(1), Color.argb(0x55, 0xFF, 0xFF, 0xFF))
+                            setColor(Color.rgb(22, 23, 28))
+                            setStroke(dp(1), Color.argb(0x40, 0xFF, 0xFF, 0xFF))
                         }
                         setImageResource(android.R.drawable.ic_menu_gallery)
                         imageTintList = android.content.res.ColorStateList.valueOf(
-                            getColor(R.color.mozera_accent_soft)
+                            getColor(R.color.mozera_text_secondary)
                         )
                         contentDescription = "صورة من الحافظة"
                         setOnClickListener { insertClipboardImage(file) }
@@ -467,16 +493,18 @@ import java.io.FileOutputStream
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER
                     }
-                    tileActions.addView(mini(if (name in pinned) "★" else "☆", onClick =  {
-                        val updated = (historyPrefs.getStringSet("pinned_images", emptySet()) ?: emptySet()).toMutableSet()
-                        if (!updated.add(name)) updated.remove(name)
-                        historyPrefs.edit().putStringSet("pinned_images", updated).apply()
-                        setInputView(onCreateInputView())
-                    }), LinearLayout.LayoutParams(0, dp(28), 1f))
-                    tileActions.addView(mini("⧉", onClick =  {
+                    tileActions.addView(iconBtn(R.drawable.ic_clip_pin,
+                        if (name in pinned) "إلغاء التثبيت" else "تثبيت",
+                        highlighted = name in pinned, onClick =  {
+                            val updated = (historyPrefs.getStringSet("pinned_images", emptySet()) ?: emptySet()).toMutableSet()
+                            if (!updated.add(name)) updated.remove(name)
+                            historyPrefs.edit().putStringSet("pinned_images", updated).apply()
+                            setInputView(onCreateInputView())
+                        }), LinearLayout.LayoutParams(0, dp(30), 1f))
+                    tileActions.addView(iconBtn(R.drawable.ic_clip_insert, "إدراج الصورة", onClick =  {
                         insertClipboardImage(file)
-                    }), LinearLayout.LayoutParams(0, dp(28), 1f))
-                    tileActions.addView(mini("🗑", onClick =  {
+                    }), LinearLayout.LayoutParams(0, dp(30), 1f))
+                    tileActions.addView(iconBtn(R.drawable.ic_clip_delete, "حذف الصورة", onClick =  {
                         val remaining = (historyPrefs.getStringSet("images", emptySet()) ?: emptySet())
                             .toMutableSet().apply { remove(name) }
                         val remainingPinned = (historyPrefs.getStringSet("pinned_images", emptySet()) ?: emptySet())
@@ -485,12 +513,16 @@ import java.io.FileOutputStream
                             .putStringSet("pinned_images", remainingPinned).apply()
                         file.delete()
                         setInputView(onCreateInputView())
-                    }), LinearLayout.LayoutParams(0, dp(28), 1f))
+                    }), LinearLayout.LayoutParams(0, dp(30), 1f))
                     val tile = LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
                         gravity = Gravity.CENTER
                         setPadding(dp(2), dp(2), dp(2), dp(2))
-                        background = glassKeyDrawable(false, false)
+                        background = GradientDrawable().apply {
+                            cornerRadius = dp(10).toFloat()
+                            setColor(Color.rgb(26, 27, 32))
+                            setStroke(dp(1), Color.argb(0x38, 0xFF, 0xFF, 0xFF))
+                        }
                         addView(thumb, LinearLayout.LayoutParams(dp(58), dp(58)))
                         addView(tileActions, LinearLayout.LayoutParams(dp(64), dp(30)))
                     }
@@ -626,23 +658,25 @@ import java.io.FileOutputStream
                 gravity = Gravity.END
                 setPadding(0, dp(3), 0, dp(6))
             }
-            actions.addView(mini(if (item in pinnedSnippets) "★" else "☆", onClick =  {
-                val updated = pinnedSnippets.toMutableSet()
-                if (!updated.add(item)) updated.remove(item)
-                snippetPrefs.edit().putStringSet("pinned", updated).apply()
-                setInputView(onCreateInputView())
-            }))
-            actions.addView(mini("✎", onClick =  {
+            actions.addView(iconBtn(R.drawable.ic_clip_pin,
+                if (item in pinnedSnippets) "إلغاء التثبيت" else "تثبيت",
+                highlighted = item in pinnedSnippets, onClick =  {
+                    val updated = pinnedSnippets.toMutableSet()
+                    if (!updated.add(item)) updated.remove(item)
+                    snippetPrefs.edit().putStringSet("pinned", updated).apply()
+                    setInputView(onCreateInputView())
+                }), LinearLayout.LayoutParams(dp(32), dp(32)))
+            actions.addView(iconBtn(R.drawable.ic_clip_edit, "تعديل", onClick =  {
                 clipboardEditingSnippet = item
                 setInputView(onCreateInputView())
-            }))
+            }), LinearLayout.LayoutParams(dp(32), dp(32)))
             if (activeFolder != "*" || clipboardPendingMove != null) {
                 actions.addView(mini("⇄", onClick =  {
                     clipboardPendingMove = if (clipboardPendingMove == item) null else item
                     setInputView(onCreateInputView())
                 }))
             }
-            actions.addView(mini("🗑", onClick =  {
+            actions.addView(iconBtn(R.drawable.ic_clip_delete, "حذف", onClick =  {
                 val items = (snippetPrefs.getStringSet("items", emptySet()) ?: emptySet()).toMutableSet()
                 items.remove(item)
                 snippetPrefs.edit()
@@ -654,7 +688,7 @@ import java.io.FileOutputStream
                     )
                     .apply()
                 setInputView(onCreateInputView())
-            }))
+            }), LinearLayout.LayoutParams(dp(32), dp(32)))
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(body)
@@ -752,7 +786,7 @@ import java.io.FileOutputStream
             }
             val options = android.graphics.BitmapFactory.Options().apply {
                 inSampleSize = sample
-                inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
             }
             android.graphics.BitmapFactory.decodeFile(file.absolutePath, options)
                 ?.takeUnless { isUniformBitmap(it) }
@@ -928,6 +962,9 @@ import java.io.FileOutputStream
                 .putStringSet("images", images)
                 .putString("last_clipboard_image_uri", source.toString())
                                 .apply()
+            clipboardChipActive = true
+            clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
+            clipboardChipImageName = file.name
             if (showFeedback) showToolbarMessage("تم استيراد الصورة إلى الحافظة الذكية")
             true
         } catch (error: Exception) {

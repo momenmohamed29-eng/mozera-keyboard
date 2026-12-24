@@ -66,21 +66,32 @@ object KeyboardDictionary {
         personalCandidates: List<String> = emptyList()
     ): String? {
         val index = if (isArabic) arabicIndex else englishIndex
+        // Index still loading: NEVER fall back to filtering the whole offline
+        // list on the IME main thread — that freeze killed the keyboard the
+        // moment autocorrect was enabled (user: "الكيبورد بيموت مني").
+        if (index == null) return null
         val normalizedLength = KeyboardTextNormalizer.normalize(word).length
         val maxDistance = if (normalizedLength >= 8) 2 else 1
-        val dictionaryCandidates = if (index == null) {
-            // First boundary can land before the async index exists — never
-            // hand the full 50k list to correction on the IME main thread.
-            SmartSuggestionEngine.offlineWords(isArabic).filter {
-                kotlin.math.abs(KeyboardTextNormalizer.normalize(it).length - normalizedLength) <= maxDistance
-            }
-        } else {
-            (normalizedLength - maxDistance..normalizedLength + maxDistance)
-                .flatMap { index.byNormalizedLength[it].orEmpty() }
-        }
+        val dictionaryCandidates = (normalizedLength - maxDistance..normalizedLength + maxDistance)
+            .flatMap { index.byNormalizedLength[it].orEmpty() }
         return AutocorrectEngine.correction(
             word, dictionaryCandidates + personalCandidates, isArabic
         )
+    }
+
+    /** Warm both indexes off the main thread at service start. */
+    fun preload(context: Context) {
+        val appContext = context.applicationContext
+        executor.execute {
+            runCatching {
+                if (arabicIndex == null) synchronized(this) {
+                    if (arabicIndex == null) arabicIndex = load(appContext, "dictionary/ar_words.txt")
+                }
+                if (englishIndex == null) synchronized(this) {
+                    if (englishIndex == null) englishIndex = load(appContext, "dictionary/en_words.txt")
+                }
+            }
+        }
     }
 
     private fun load(context: Context, assetPath: String): Index {

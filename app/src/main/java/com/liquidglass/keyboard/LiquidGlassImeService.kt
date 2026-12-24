@@ -73,7 +73,9 @@ class LiquidGlassImeService : InputMethodService() {
     internal val handler = Handler(Looper.getMainLooper())
     internal val clipboardManager by lazy { getSystemService(CLIPBOARD_SERVICE) as ClipboardManager }
     private val clipboardChangeListener = ClipboardManager.OnPrimaryClipChangedListener {
-        captureClipboardTextHistory()
+        // Silent like Gboard: no toast on plain copies (user: the feedback
+        // was polluting the notification area).
+        captureClipboardTextHistory(showFeedback = false)
     }
     private var clipboardListenerRegistered = false
     private val layoutChangeReceiver = object : BroadcastReceiver() {
@@ -172,6 +174,14 @@ class LiquidGlassImeService : InputMethodService() {
     @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
     override fun onCreate() {
         super.onCreate()
+        // Warm the heavy indexes BEFORE the first keystroke ever needs them
+        // (typing smoothness: no lazy build on the IME main thread).
+        imageExecutor.execute {
+            runCatching {
+                KeyboardDictionary.preload(this@LiquidGlassImeService)
+                SmartSuggestionEngine.warmUp()
+            }
+        }
         val filter = IntentFilter().apply { addAction(ACTION_LAYOUT_CHANGED); addAction(ACTION_START_VOICE) }
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(layoutChangeReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -206,6 +216,12 @@ class LiquidGlassImeService : InputMethodService() {
     internal var clipboardSortNewest = true
     internal var clipboardManageFolders = false
     internal var clipboardAddingFolder = false
+    // Gboard-style copy chip: shows ONCE right after a copy, vanishes the
+    // moment the user types, lives on only inside the clipboard panel.
+    internal var clipboardChipActive = false
+    internal var clipboardChipAtMs = 0L
+    internal var clipboardChipImageName: String? = null
+    private val IMAGE_CHIP_TEXT = "صورة من الحافظة"
     internal var screenshotObserver: android.database.ContentObserver? = null
     internal var translationDraft: String = ""
     internal var translationSourceLanguage: String = "auto"
@@ -333,10 +349,11 @@ class LiquidGlassImeService : InputMethodService() {
             gravity = Gravity.CENTER
             setPadding(dp(2), dp(1), dp(2), dp(1))
         }
-        repeat(3) {
+        repeat(4) {
             val chip = makeActionButton("") { }
             chip.visibility = View.GONE
-            chip.textSize = 12f
+            chip.textSize = 13f
+            chip.setPadding(dp(10), dp(6), dp(10), dp(6))
             // One line, ellipsized, tall enough box — the strip must never
             // clip glyphs again ("نصه بس اللي ظاهر").
             chip.maxLines = 1
@@ -349,7 +366,6 @@ class LiquidGlassImeService : InputMethodService() {
         suggestionScroll.addView(suggestions)
         suggestionStrip = suggestions
         suggestionContainer = suggestionScroll
-        topBar.addView(suggestionScroll, LinearLayout.LayoutParams(0, dp(40), 1f).apply { leftMargin = dp(4); rightMargin = dp(4) })
         // Keep the mic pinned to the far end even when the suggestion strip
         // is hidden: a weight-1 spacer preserves the gap so the mic and the
         // quick-settings button never sit stuck together (user feedback
@@ -375,6 +391,17 @@ class LiquidGlassImeService : InputMethodService() {
                 root.addView(createTranslationPanel())
             }
             root.addView(topBar)
+        }
+
+        // Gboard position: the suggestion strip is its OWN full-width row
+        // between the toolbar and the keys — never squeezed inside the bar
+        // (user: "الاقتراحات مرمية في الجنب ومقصوصة").
+        if (!isClipboardPanelVisible && !isEmojiPanelVisible && !isVoicePanelVisible &&
+            !isQuickSettingsVisible
+        ) {
+            root.addView(suggestionScroll, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)
+            ).apply { topMargin = dp(2); bottomMargin = dp(2) })
         }
 
         if (isTextEditSheetVisible && !isClipboardPanelVisible &&
@@ -650,14 +677,19 @@ class LiquidGlassImeService : InputMethodService() {
                 ?: EditorInfo.IME_ACTION_UNSPECIFIED
         )
         val enterBtn = makeActionButton(enterLabel) {
+            // Gboard-exact, crash-proof: newline is a TEXT commit (never key
+            // injection — injected ENTER made WhatsApp close the keyboard),
+            // editor actions run first and fall back to newline if refused.
             runCatching {
                 val ic = currentInputConnection ?: return@runCatching
                 val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: 0
-                if (action != 0 && action != EditorInfo.IME_ACTION_NONE) {
-                    ic.performEditorAction(action)
-                } else sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+                when (action) {
+                    EditorInfo.IME_ACTION_NONE, EditorInfo.IME_ACTION_UNSPECIFIED ->
+                        ic.commitText("\n", 1)
+                    else -> if (ic.performEditorAction(action) != true) ic.commitText("\n", 1)
+                }
             }.onFailure {
-                runCatching { sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER) }
+                runCatching { currentInputConnection?.commitText("\n", 1) }
             }
         }.apply {
             textSize = 23f
@@ -729,6 +761,17 @@ class LiquidGlassImeService : InputMethodService() {
                 setInputView(onCreateInputView())
             }
         ).apply { contentDescription = "فاصلة — مطولاً لإيموجي"; textSize = 18f }
+        // Gboard #9: the emoji mark is drawn ON the comma key itself — small
+        // emoji on top, the comma below it (long-press still opens emoji).
+        commaEmojiButton.text = android.text.SpannableStringBuilder(
+            "\u263A\n" + KeyboardLayoutPolicy.commaKeyLabel(currentLanguage.isArabic)
+        ).apply {
+            setSpan(
+                android.text.style.RelativeSizeSpan(0.58f), 0, 1,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        commaEmojiButton.setLineSpacing(dp(1).toFloat(), 1f)
         val periodButton = makeKeyButton(".") {
             commitKeyboardText(".")
         }.apply { contentDescription = "نقطة"; textSize = 18f }
@@ -894,6 +937,13 @@ class LiquidGlassImeService : InputMethodService() {
                                 allowPersonalData = learnPersonalData,
                                 allowWords = learnWords
                             )
+                            if (learnWords) {
+                                val prevWord = before.dropLast(token.length).trimEnd()
+                                    .split(Regex("\\s+")).lastOrNull()
+                                if (prevWord != null) {
+                                    NextWordStore.learn(this, prevWord, token)
+                                }
+                            }
                         }
                     }
                 }
@@ -995,6 +1045,13 @@ class LiquidGlassImeService : InputMethodService() {
             renderSuggestions(emptyList())
             return
         }
+        // Gboard hides the strip on emoji/voice/quick/clipboard surfaces.
+        if (isEmojiPanelVisible || isVoicePanelVisible || isQuickSettingsVisible ||
+            isClipboardPanelVisible
+        ) {
+            renderSuggestions(emptyList())
+            return
+        }
 
         val prefix = SmartSuggestionEngine.lastWordPrefix(before)
         // Follow the language of the word being typed, not just the keyboard
@@ -1027,9 +1084,17 @@ class LiquidGlassImeService : InputMethodService() {
         val afterSpace = before.lastOrNull()?.isWhitespace() == true
         val immediate = when {
             contextForeign -> emptyList()
-            afterSpace -> runCatching {
-                SmartSuggestionEngine.suggest(before, isArabic, emptyList())
-            }.getOrDefault(emptyList())
+            afterSpace -> {
+                val learned = runCatching {
+                    NextWordStore.next(this, lastWord)
+                }.getOrDefault(emptyList())
+                val base = runCatching {
+                    SmartSuggestionEngine.suggest(before, isArabic, emptyList())
+                }.getOrDefault(emptyList())
+                (base + learned.map { KeyboardSuggestion(it, 0) })
+                    .distinctBy { it.text }
+                    .take(4)
+            }
             personalCandidates.isNotEmpty() -> personalCandidates.map {
                 KeyboardSuggestion(it, lastWord.length)
             }
@@ -1041,7 +1106,10 @@ class LiquidGlassImeService : InputMethodService() {
         // surfaces in the strip even while word suggestions exist — it used
         // to appear only when nothing else matched, i.e. never.
         val clipChip = clipboardFallbackSuggestion(before).firstOrNull()
-        val mergedStrip = (listOfNotNull(clipChip) + immediate)
+        val imageChip = if (clipboardChipActive && clipboardChipImageName != null &&
+            android.os.SystemClock.elapsedRealtime() - clipboardChipAtMs <= 8000
+        ) KeyboardSuggestion(IMAGE_CHIP_TEXT, 0) else null
+        val mergedStrip = (listOfNotNull(clipChip, imageChip) + immediate)
             .distinctBy { it.text }
             .take(suggestionViews.size.coerceAtLeast(1))
         renderSuggestions(mergedStrip)
@@ -1065,6 +1133,10 @@ class LiquidGlassImeService : InputMethodService() {
 
     private fun clipboardFallbackSuggestion(before: String): List<KeyboardSuggestion> {
         if (!KeyboardPrefs.isSmartClipboardEnabled(this)) return emptyList()
+        // Gboard: the copied-text chip appears once, right after the copy,
+        // and disappears as soon as the user starts typing.
+        if (!clipboardChipActive || clipboardChipImageName != null) return emptyList()
+        if (android.os.SystemClock.elapsedRealtime() - clipboardChipAtMs > 8000) return emptyList()
         val prefs = getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
         val latest = ClipboardHistoryCodec.decode(prefs.getString("text_history_v2", null).orEmpty())
             .firstOrNull { it.isNotBlank() && !before.trimEnd().endsWith(it.take(20)) }
@@ -1089,10 +1161,10 @@ class LiquidGlassImeService : InputMethodService() {
             chip.visibility = if (suggestion == null) View.GONE else View.VISIBLE
             if (index == mainIndex) {
                 chip.typeface = android.graphics.Typeface.DEFAULT_BOLD
-                chip.textSize = 13f
+                chip.textSize = 14f
             } else {
                 chip.typeface = android.graphics.Typeface.DEFAULT
-                chip.textSize = 12f
+                chip.textSize = 13f
             }
             chip.setOnClickListener {
                 val selected = suggestions.getOrNull(index) ?: return@setOnClickListener
@@ -1102,8 +1174,16 @@ class LiquidGlassImeService : InputMethodService() {
                     val start = (end - selected.replaceLength).coerceAtLeast(0)
                     translationEditor.text?.replace(start, end, selected.text)
                     translationEditor.setSelection(start + selected.text.length)
+                } else if (selected.text == IMAGE_CHIP_TEXT) {
+                    clipboardChipImageName?.let { insertClipboardImage(it) }
                 } else {
                     val connection = currentInputConnection ?: return@setOnClickListener
+                    // The typed word chip is already committed on the field:
+                    // tapping it just keeps it (never duplicate the letters).
+                    if (selected.replaceLength == 0) {
+                        val currentBefore = connection.getTextBeforeCursor(80, 0)?.toString().orEmpty()
+                        if (currentBefore.trimEnd().endsWith(selected.text)) return@setOnClickListener
+                    }
                     connection.deleteSurroundingText(selected.replaceLength, 0)
                     connection.commitText(selected.text, 1)
                 }
@@ -1182,9 +1262,7 @@ class LiquidGlassImeService : InputMethodService() {
         } else word
         if (normalized != word) return normalized
         if (!KeyboardPrefs.isAutocorrectEnabled(this)) return word
-        val learnedWords = PersonalLexiconStore.entries(this)
-            .filter { it.kind == PersonalEntryKind.WORD }
-            .map { it.value }
+        val learnedWords = PersonalLexiconStore.wordCandidatesNear(this, word)
         return KeyboardDictionary.correctCached(word, isArabic, learnedWords) ?: word
     }
 
@@ -1202,6 +1280,7 @@ class LiquidGlassImeService : InputMethodService() {
     }
 
     private fun commitKeyboardText(value: String) {
+        if (value.any { it.isLetter() }) clipboardChipActive = false
         if (isTranslationPanelVisible) {
             val field = translationInputField
             if (field != null) {
@@ -1656,7 +1735,7 @@ class LiquidGlassImeService : InputMethodService() {
         val optionViews = candidates.map { alternative ->
             TextView(this).apply {
                 text = alternative
-                textSize = 16f
+                textSize = 18f
                 setTextColor(getColor(R.color.mozera_text_primary))
                 gravity = Gravity.CENTER
                 includeFontPadding = false
@@ -1683,8 +1762,11 @@ class LiquidGlassImeService : InputMethodService() {
         }
         val parent = anchor.rootView
         val availableWidth = (parent.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) - dp(8)
-        val popupWidth = minOf(dp(360), availableWidth).coerceAtLeast(dp(120))
-        val popupHeight = dp(58)
+        // Gboard hugs its options: the popup is only as wide as the choices
+        // (a fixed 360dp slab read as a cheap floating bar).
+        val popupWidth = minOf(availableWidth, candidates.size * dp(46) + dp(16))
+            .coerceAtLeast(dp(110))
+        val popupHeight = dp(64)
         val popup = PopupWindow(choiceScroll, popupWidth, popupHeight, false).apply {
             isTouchable = false
             isOutsideTouchable = false
@@ -1930,7 +2012,7 @@ class LiquidGlassImeService : InputMethodService() {
     // layout that stays perfectly centered in BOTH RTL and LTR (compound
     // drawables drifted to one side — user feedback 2026-12-23: mic/quick/
     // emoji buttons "thrown to the side, clipped").
-    private fun makeIconActionButton(iconRes: Int, description: String, onClick: () -> Unit): FrameLayout =
+    internal fun makeIconActionButton(iconRes: Int, description: String, onClick: () -> Unit): FrameLayout =
         FrameLayout(this).apply {
             contentDescription = description
             isClickable = true
@@ -1968,7 +2050,7 @@ class LiquidGlassImeService : InputMethodService() {
             layoutParams = LinearLayout.LayoutParams(width, 1)
         }
 
-    private fun vibrateKey() {
+    internal fun vibrateKey() {
         if (!KeyboardPrefs.isHapticEnabled(this)) return
         try {
             @Suppress("DEPRECATION")
