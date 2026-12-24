@@ -408,20 +408,33 @@ class LiquidGlassImeService : InputMethodService() {
     @Volatile internal var isImeSessionActive = false
     internal val screenshotRetryShort = Runnable { if (isImeSessionActive) requestScreenshotImport() }
     internal val screenshotRetryLong = Runnable { if (isImeSessionActive) requestScreenshotImport() }
-    /** Bounded negative preview cache: failed files are not decoded again in a loop. */
-    internal val clipboardThumbnailFailures = android.util.LruCache<String, Boolean>(32)
-    /** File name -> metadata fingerprint validated by a real decoded preview. */
-    internal val clipboardPreviewValidated = java.util.concurrent.ConcurrentHashMap<String, String>()
-    /** Metadata key -> callbacks awaiting the single in-flight preview decode. */
-    internal val clipboardPreviewInFlight =
-        java.util.concurrent.ConcurrentHashMap<String, MutableList<(android.graphics.Bitmap?) -> Unit>>()
-    internal val clipboardPreviewInFlightLock = Any()
     /** Dedicated lane for startup warmup/model downloads; never image work. */
     private val warmupExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "MOZERA-Warmup").apply { isDaemon = true }
     }
-    /** Decoded clipboard thumbnails keyed by stored file name (panel rebuilds stay instant). */
-    internal val clipboardThumbnailCache = android.util.LruCache<String, android.graphics.Bitmap>(32)
+    /** Race-safe single-flight preview decode/cache orchestration (bounded caches). */
+    internal val clipboardPreviewOrchestrator: PreviewDecodeOrchestrator<android.graphics.Bitmap> by lazy {
+        PreviewDecodeOrchestrator(
+            executor = { task -> imageExecutor.execute(task) },
+            probe = { name ->
+                val file = File(File(filesDir, "clipboard-images"), name)
+                val exists = file.isFile
+                PreviewFileIdentity(
+                    exists = exists,
+                    sizeBytes = if (exists) file.length() else 0L,
+                    lastModifiedMs = if (exists) file.lastModified() else 0L
+                )
+            },
+            decoder = { name, edge ->
+                decodeValidatedClipboardPreview(File(File(filesDir, "clipboard-images"), name), edge)
+            },
+            releaser = { bitmap ->
+                if (!bitmap.isRecycled) runCatching { bitmap.recycle() }
+            },
+            isUsable = { bitmap -> ClipboardThumbnailDecodePolicy.isValid(bitmap) },
+            deliver = { action -> handler.post(action) }
+        )
+    }
     /** File names of clipboard images currently being inserted (duplicate guard). */
     internal val clipboardImageInserting = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** Last accepted insertion time per image for accidental double-tap protection. */
@@ -1471,9 +1484,8 @@ class LiquidGlassImeService : InputMethodService() {
             ) return null
             val file = File(File(filesDir, "clipboard-images"), imageName)
             if (!file.isFile || file.length() <= 0L) return null
-            val cachedThumb = clipboardThumbnailCache.get(clipboardPreviewCacheKey(file))
+            val cachedThumb = cachedClipboardPreview(file)
             if (ClipboardThumbnailDecodePolicy.isValid(cachedThumb) && cachedThumb != null) {
-                clipboardPreviewValidated[file.name] = clipboardPreviewFingerprint(file)
                 clipboardChipThumbnail = cachedThumb
                 clipboardChipThumbnailName = imageName
             } else {

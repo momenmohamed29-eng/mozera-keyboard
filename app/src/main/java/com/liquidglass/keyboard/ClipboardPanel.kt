@@ -1029,206 +1029,82 @@ import java.io.FileOutputStream
             val selection = "$pathColumn LIKE ? OR $pathColumn LIKE ?"
             val baseArgs = arrayOf("%Screenshot%", "%screenshot%")
 
-            var cursorMsVar = clipPrefs.getLong("last_screenshot_import", 0L)
-            var cursorIdVar = clipPrefs.getLong("last_screenshot_import_id", 0L)
-            val rawFailed = clipPrefs.getStringSet("screenshot_failed_imports", emptySet()) ?: emptySet()
-            val sanitized = ScreenshotImportPolicy.sanitizeFailedEntries(rawFailed)
-            val failedSet = sanitized.toMutableSet()
-            var importedCount = 0
-            var schemaVar = clipPrefs.getInt("screenshot_discovery_schema", 0)
-
-            fun persist(): Boolean = clipPrefs.edit()
-                .putLong("last_screenshot_import", cursorMsVar)
-                .putLong("last_screenshot_import_id", cursorIdVar)
-                .putStringSet("screenshot_failed_imports", failedSet.toSet())
-                .putInt("screenshot_discovery_schema", schemaVar)
-                .commit()
-
-            // Persist sanitized state (drops malformed/duplicate entries) if it changed.
-            if (sanitized != rawFailed) persist()
-
-            // Bootstrap (once per install/upgrade): import a bounded window of
-            // the NEWEST existing screenshots, oldest-first inside that window,
-            // then baseline the cursor at the newest one. Older gallery history
-            // is intentionally not flooded into the clipboard store. This fixes
-            // captures taken while the keyboard was closed being stuck behind
-            // a huge ascending backlog (v35.6 regression).
-            if (ScreenshotImportPolicy.isBootstrapRequired(schemaVar)) {
-                val newestRows = runCatching {
-                    val rows = ArrayList<Pair<Long, Long>>()
-                    contentResolver.query(
-                        uri, projection, selection, baseArgs,
-                        "$dateAddedColumn DESC, $idColumn DESC"
-                    )?.use { cursor ->
-                        val dateIndex = cursor.getColumnIndexOrThrow(dateAddedColumn)
-                        val idIndex = cursor.getColumnIndexOrThrow(idColumn)
-                        while (cursor.moveToNext() &&
-                            rows.size < ScreenshotImportPolicy.BOOTSTRAP_MAX_ITEMS
-                        ) {
-                            rows.add((cursor.getLong(dateIndex) * 1000L) to cursor.getLong(idIndex))
-                        }
+            fun queryRows(
+                querySelection: String,
+                queryArgs: Array<String>,
+                sortOrder: String,
+                maxRows: Int
+            ): ScreenshotQueryResult = readScreenshotQuery(dateAddedColumn, idColumn, maxRows) {
+                val cursor = contentResolver.query(
+                    uri, projection, querySelection, queryArgs, sortOrder
+                ) ?: return@readScreenshotQuery null
+                object : ScreenshotRowCursor {
+                    override fun columnIndexOrThrow(columnName: String): Int =
+                        cursor.getColumnIndexOrThrow(columnName)
+                    override fun moveToNext(): Boolean = cursor.moveToNext()
+                    override fun getLong(columnIndex: Int): Long = cursor.getLong(columnIndex)
+                    override fun close() {
+                        runCatching { cursor.close() }
                     }
-                    rows
-                }.getOrDefault(emptyList())
-                if (newestRows.isEmpty()) {
-                    val baseline = ScreenshotImportPolicy.emptyBaselineCursor(System.currentTimeMillis())
-                    val next = ScreenshotImportPolicy.advanceCursor(
-                        cursorMsVar, cursorIdVar, baseline.first, baseline.second
+                }
+            }
+
+            val mediaQuery = object : ScreenshotMediaQuery {
+                override fun queryNewest(limit: Int): ScreenshotQueryResult =
+                    queryRows(selection, baseArgs, "$dateAddedColumn DESC, $idColumn DESC", limit)
+
+                override fun queryNewer(
+                    cursorMs: Long,
+                    cursorId: Long,
+                    scanLimit: Int
+                ): ScreenshotQueryResult {
+                    var scanSelection = "($selection)"
+                    val scanArgs = baseArgs.toMutableList()
+                    if (cursorMs > 0L || cursorId > 0L) {
+                        val cursorSeconds = cursorMs / 1000L
+                        scanSelection += " AND ($dateAddedColumn > ? OR ($dateAddedColumn = ? AND $idColumn > ?))"
+                        scanArgs += cursorSeconds.toString()
+                        scanArgs += cursorSeconds.toString()
+                        scanArgs += cursorId.toString()
+                    }
+                    return queryRows(
+                        scanSelection,
+                        scanArgs.toTypedArray(),
+                        "$dateAddedColumn ASC, $idColumn ASC",
+                        scanLimit
                     )
-                    cursorMsVar = next.first
-                    cursorIdVar = next.second
-                    schemaVar = ScreenshotImportPolicy.DISCOVERY_SCHEMA_VERSION
-                    persist()
-                } else {
-                    val windowAsc = ScreenshotImportPolicy.selectBootstrapWindow(newestRows)
-                    var paused = false
-                    for ((ms, id) in windowAsc) {
-                        if (!ScreenshotImportPolicy.withinImportBudget(importedCount)) {
-                            paused = true
-                            break
-                        }
-                        if (ScreenshotImportPolicy.hasFailure(failedSet, ms, id)) {
-                            val next = ScreenshotImportPolicy.advanceCursor(cursorMsVar, cursorIdVar, ms, id)
-                            cursorMsVar = next.first
-                            cursorIdVar = next.second
-                            if (!persist()) { paused = true; break }
-                            continue
-                        }
-                        val imageUri = android.content.ContentUris.withAppendedId(uri, id)
-                        val saved = runCatching {
-                            saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
-                        }.getOrDefault(false)
-                        if (saved) {
-                            importedCount++
-                            val next = ScreenshotImportPolicy.advanceCursor(cursorMsVar, cursorIdVar, ms, id)
-                            cursorMsVar = next.first
-                            cursorIdVar = next.second
-                            if (!persist()) { paused = true; break }
-                        } else {
-                            val updated = ScreenshotImportPolicy.recordFailure(failedSet, ms, id, 1)
-                            if (updated == null) {
-                                // Queue full: pause without advancing past this item.
-                                paused = true
-                                break
-                            }
-                            failedSet.clear()
-                            failedSet.addAll(updated)
-                            val next = ScreenshotImportPolicy.advanceCursor(cursorMsVar, cursorIdVar, ms, id)
-                            cursorMsVar = next.first
-                            cursorIdVar = next.second
-                            if (!persist()) { paused = true; break }
-                        }
-                    }
-                    if (!paused) {
-                        val newest = windowAsc.last()
-                        val next = ScreenshotImportPolicy.advanceCursor(
-                            cursorMsVar, cursorIdVar, newest.first, newest.second
-                        )
-                        cursorMsVar = next.first
-                        cursorIdVar = next.second
-                        schemaVar = ScreenshotImportPolicy.DISCOVERY_SCHEMA_VERSION
-                    }
-                    persist()
                 }
             }
 
-            // Phase 1: retry pending failures independently of the cursor,
-            // oldest (dateAdded, id) first so newer items cannot starve them.
-            val retryList = ScreenshotImportPolicy.pendingOrder(failedSet)
-            var retried = 0
-            for ((ms, id, attempts) in retryList) {
-                if (!ScreenshotImportPolicy.withinRetryBudget(retried) ||
-                    !ScreenshotImportPolicy.withinImportBudget(importedCount)) break
+            val store = object : ScreenshotDiscoveryStore {
+                override fun load(): ScreenshotDiscoveryState = ScreenshotDiscoveryState(
+                    cursorMs = clipPrefs.getLong("last_screenshot_import", 0L),
+                    cursorId = clipPrefs.getLong("last_screenshot_import_id", 0L),
+                    schemaVersion = clipPrefs.getInt("screenshot_discovery_schema", 0),
+                    failedEntries = clipPrefs.getStringSet("screenshot_failed_imports", emptySet())
+                        ?: emptySet()
+                )
+
+                override fun save(state: ScreenshotDiscoveryState): Boolean = clipPrefs.edit()
+                    .putLong("last_screenshot_import", state.cursorMs)
+                    .putLong("last_screenshot_import_id", state.cursorId)
+                    .putStringSet("screenshot_failed_imports", state.failedEntries)
+                    .putInt("screenshot_discovery_schema", state.schemaVersion)
+                    .commit()
+            }
+
+            val importer: (Long, Long) -> Boolean = { _, id ->
                 val imageUri = android.content.ContentUris.withAppendedId(uri, id)
-                val saved = runCatching {
-                    saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
-                }.getOrDefault(false)
-                retried++
-                if (saved) {
-                    importedCount++
-                    val updated = ScreenshotImportPolicy.removeFailure(failedSet, ms, id)
-                    failedSet.clear()
-                    failedSet.addAll(updated)
-                    if (ScreenshotImportPolicy.shouldAdvanceCursor(imported = true, failureRecorded = false) &&
-                        ScreenshotImportPolicy.compareCursor(ms, id, cursorMsVar, cursorIdVar) > 0) {
-                        cursorMsVar = ms
-                        cursorIdVar = id
-                    }
-                } else {
-                    // Existing pending item: updated in place, never evicted.
-                    ScreenshotImportPolicy.recordFailure(failedSet, ms, id, attempts + 1)?.let { updated ->
-                        failedSet.clear()
-                        failedSet.addAll(updated)
-                    }
-                }
-                if (!persist()) break
+                saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
             }
 
-            // Phase 2: discover items newer than the snapshot cursor in
-            // ascending (dateAdded, id) order. Every item is either imported or
-            // durably queued before the cursor advances past it; a full queue
-            // pauses discovery without consuming this item. Skipped while a
-            // bootstrap is paused so old backlog cannot starve new captures.
-            if (!ScreenshotImportPolicy.isBootstrapRequired(schemaVar)) {
-            val scanStartMs = cursorMsVar
-            val scanStartId = cursorIdVar
-            var scanSelection = "($selection)"
-            val scanArgs = baseArgs.toMutableList()
-            if (scanStartMs > 0L || scanStartId > 0L) {
-                val cursorSeconds = scanStartMs / 1000L
-                scanSelection += " AND ($dateAddedColumn > ? OR ($dateAddedColumn = ? AND $idColumn > ?))"
-                scanArgs += cursorSeconds.toString()
-                scanArgs += cursorSeconds.toString()
-                scanArgs += scanStartId.toString()
-            }
-            val scanSort = "$dateAddedColumn ASC, $idColumn ASC"
-            var scanned = 0
-            contentResolver.query(uri, projection, scanSelection, scanArgs.toTypedArray(), scanSort)?.use { cursor ->
-                val dateIndex = cursor.getColumnIndexOrThrow(dateAddedColumn)
-                val idIndex = cursor.getColumnIndexOrThrow(idColumn)
-                while (cursor.moveToNext() &&
-                    ScreenshotImportPolicy.withinScanBudget(scanned) &&
-                    ScreenshotImportPolicy.withinImportBudget(importedCount)
-                ) {
-                    scanned++
-                    val dateAdded = cursor.getLong(dateIndex) * 1000L
-                    val id = cursor.getLong(idIndex)
-                    if (!ScreenshotImportPolicy.shouldProcessNewer(dateAdded, id, scanStartMs, scanStartId)) continue
-                    val alreadyQueued = ScreenshotImportPolicy.hasFailure(failedSet, dateAdded, id)
-                    if (!alreadyQueued) {
-                        val imageUri = android.content.ContentUris.withAppendedId(uri, id)
-                        val saved = runCatching {
-                            saveClipboardImage(imageUri, showFeedback = false, forceImport = true)
-                        }.getOrDefault(false)
-                        if (saved) {
-                            importedCount++
-                            if (ScreenshotImportPolicy.shouldAdvanceCursor(imported = true, failureRecorded = false) &&
-                                ScreenshotImportPolicy.compareCursor(dateAdded, id, cursorMsVar, cursorIdVar) > 0) {
-                                cursorMsVar = dateAdded
-                                cursorIdVar = id
-                            }
-                            if (!persist()) break
-                            continue
-                        }
-                        val updated = ScreenshotImportPolicy.recordFailure(failedSet, dateAdded, id, 1)
-                        if (updated == null) {
-                            // Queue full: pause discovery. Cursor stays before this
-                            // item so it is processed after capacity is freed.
-                            break
-                        }
-                        failedSet.clear()
-                        failedSet.addAll(updated)
-                    }
-                    if (ScreenshotImportPolicy.shouldAdvanceCursor(imported = false, failureRecorded = true) &&
-                        ScreenshotImportPolicy.compareCursor(dateAdded, id, cursorMsVar, cursorIdVar) > 0) {
-                        cursorMsVar = dateAdded
-                        cursorIdVar = id
-                    }
-                    if (!persist()) break
-                }
-            }
-            }
-        } catch (t: Throwable) { /* gallery unreadable: keep keyboard alive */ }
+            // Explicit query results distinguish query failure from an empty
+            // gallery; persistence only happens inside the runner after a
+            // complete valid query snapshot.
+            ScreenshotDiscoveryRunner(mediaQuery, store, importer).run()
+        } catch (t: Throwable) {
+            // Gallery unreadable: keep the keyboard alive and state untouched.
+        }
     }
 
     /**
@@ -1374,9 +1250,7 @@ import java.io.FileOutputStream
             val file = File(directory, name)
             val thumbKey = ClipboardThumbnailCachePolicy.key(name, file.length(), file.lastModified())
             ClipboardImagePersistence.deleteImage(prefs, directory, name)
-            clipboardThumbnailCache.remove(thumbKey)
-            clipboardThumbnailFailures.remove(thumbKey)
-            clipboardPreviewValidated.remove(name)
+            invalidateClipboardPreviewState(name, thumbKey)
             clipboardImageLastInsertMs.remove(name)
             handler.post {
                 if (clipboardChipImageName == name) {
@@ -1449,7 +1323,6 @@ import java.io.FileOutputStream
                 destination = null
                 if (outcome == ClipboardImagePersistence.StoreOutcome.DUPLICATE) return true
                 if (outcome == ClipboardImagePersistence.StoreOutcome.FAILED) return false
-                clipboardThumbnailCache.remove(ClipboardThumbnailCachePolicy.key(finalFile.name, finalFile.length(), finalFile.lastModified()))
                 handler.post {
                     clipboardChipActive = true
                     clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
