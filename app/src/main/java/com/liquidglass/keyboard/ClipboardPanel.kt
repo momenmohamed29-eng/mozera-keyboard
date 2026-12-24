@@ -624,7 +624,8 @@ import java.io.FileOutputStream
                             setStroke(dp(1), Color.argb(0x88, 0xFF, 0x6E, 0x7A))
                         }
                     }
-                    val cachedThumb = clipboardThumbnailCache.get(file.name)
+                    val thumbKey = ClipboardThumbnailCachePolicy.key(file.name, file.length(), file.lastModified())
+                    val cachedThumb = clipboardThumbnailCache.get(thumbKey)
                     if (cachedThumb != null && !cachedThumb.isRecycled) {
                         applyBitmap(cachedThumb)
                     } else {
@@ -632,7 +633,7 @@ import java.io.FileOutputStream
                             val bm = runCatching {
                                 decodeSampledBitmapForDisplay(file.absolutePath, dp(64), dp(64))
                             }.getOrNull()
-                            if (bm != null) clipboardThumbnailCache.put(file.name, bm)
+                            if (bm != null) clipboardThumbnailCache.put(thumbKey, bm)
                             thumb.post {
                                 // Never bind a late decode to a recycled/other tile.
                                 if (thumb.tag != name) return@post
@@ -1089,6 +1090,11 @@ import java.io.FileOutputStream
 
     /** Insert a stored clipboard image into the focused field (FileProvider URI + commitContent). */
     internal fun LiquidGlassImeService.insertClipboardImage(file: java.io.File): Boolean {
+        if (!ClipboardImageInsertionPolicy.canStart(clipboardImageInserting, file.name)) {
+            showToolbarMessage("جاري إدراج الصورة…")
+            return false
+        }
+        clipboardImageInserting.add(file.name)
         try {
             val uri = androidx.core.content.FileProvider.getUriForFile(
                 this, "$packageName.fileprovider", file
@@ -1108,6 +1114,8 @@ import java.io.FileOutputStream
         } catch (t: Throwable) {
             showToolbarMessage("تعذر إدراج الصورة.")
             return false
+        } finally {
+            clipboardImageInserting.remove(file.name)
         }
     }
 
@@ -1173,7 +1181,7 @@ import java.io.FileOutputStream
                 .putStringSet("image_hashes", hashes)
                 .putString("last_clipboard_image_uri", source.toString())
                 .apply()
-            clipboardThumbnailCache.remove(file.name)
+            clipboardThumbnailCache.remove(ClipboardThumbnailCachePolicy.key(file.name, file.length(), file.lastModified()))
             handler.post {
                 clipboardChipActive = true
                 clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
@@ -1215,6 +1223,11 @@ import java.io.FileOutputStream
             showToolbarMessage("التطبيق المفتوح لا يدعم استقبال الصور من لوحة المفاتيح.")
             return false
         }
+        if (!ClipboardImageInsertionPolicy.canStart(clipboardImageInserting, fileName)) {
+            showToolbarMessage("جاري إدراج الصورة…")
+            return false
+        }
+        clipboardImageInserting.add(fileName)
         try {
             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", imageFile)
             val mimeType = when (imageFile.extension.lowercase()) {
@@ -1236,6 +1249,8 @@ import java.io.FileOutputStream
         } catch (error: Exception) {
             showToolbarMessage("تعذر إدراج الصورة: " + (error.localizedMessage ?: "خطأ غير معروف"))
             return false
+        } finally {
+            clipboardImageInserting.remove(fileName)
         }
     }
 

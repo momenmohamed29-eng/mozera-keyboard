@@ -215,3 +215,11 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Reviewed all `applyBodyMaterial()` call sites (TranslationPanel x2, VoicePanel, QuickSettingsPanel, ClipboardPanel, sheet radius 14, keyboard root radius 28): cache was the conflict; call-site values unchanged this round.
 - Build/lint/tests: testDebugUnitTest 237 tests / 0 failures; lintDebug 0 errors; compileDebugSources success; assembleDebug success.
 - NOT VERIFIED ON DEVICE (Honor 400 Pro not available in the workspace).
+
+### 2026-12-24 — v35 (branch freebuff/mozera-repairs): clipboard reliability + image insertion guard — JVM tests; device pending
+
+- Root-cause focus: thumbnail cache keyed only by file name could reuse a preview for replaced content; image insertion had no in-flight duplicate guard; lifecycle/panel reset already in place from v30.
+- Fix: `ClipboardThumbnailCachePolicy` keys thumbnails by (fileName, sizeBytes, lastModifiedMs); panel and suggestion chip now use it. `ClipboardImageInsertionPolicy` prevents a second commitContent while an image is already inserting; both insert paths wrapped in try/finally to release the guard.
+- No change to text clipboard behavior, autocorrect, suggestions, or Honor glass caches.
+- Build/lint/tests: testDebugUnitTest 247 tests / 0 failures; lintDebug 0 errors; compileDebugSources success; assembleDebug success.
+- NOT VERIFIED ON DEVICE (Honor 400 Pro not available in the workspace).

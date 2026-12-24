@@ -388,6 +388,8 @@ class LiquidGlassImeService : InputMethodService() {
     }
     /** Decoded clipboard thumbnails keyed by stored file name (panel rebuilds stay instant). */
     internal val clipboardThumbnailCache = android.util.LruCache<String, android.graphics.Bitmap>(32)
+    /** File names of clipboard images currently being inserted (duplicate guard). */
+    internal val clipboardImageInserting = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** Live enter/search key — the label is refreshed on every input start so
      *  a stale search glyph never shows in a chat (and vice versa). */
     private var enterButton: TextView? = null
@@ -1505,7 +1507,8 @@ class LiquidGlassImeService : InputMethodService() {
      * filled by the clipboard panel as well.
      */
     private fun ensureClipboardChipThumbnail(imageName: String, file: File) {
-        val cached = clipboardThumbnailCache.get(imageName)
+        val thumbKey = ClipboardThumbnailCachePolicy.key(file.name, file.length(), file.lastModified())
+        val cached = clipboardThumbnailCache.get(thumbKey)
         if (cached != null && !cached.isRecycled) {
             clipboardChipThumbnail = cached
             clipboardChipThumbnailName = imageName
@@ -1518,7 +1521,7 @@ class LiquidGlassImeService : InputMethodService() {
             val bm = runCatching {
                 decodeSampledBitmapForDisplay(file.absolutePath, side, side)
             }.getOrNull()
-            if (bm != null) clipboardThumbnailCache.put(imageName, bm)
+            if (bm != null) clipboardThumbnailCache.put(thumbKey, bm)
             handler.post {
                 if (bm == null) {
                     if (clipboardChipThumbnailRequested == imageName) {
