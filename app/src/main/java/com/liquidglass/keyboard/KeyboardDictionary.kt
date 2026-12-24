@@ -106,6 +106,10 @@ object KeyboardDictionary {
         return corrected
     }
 
+    /** True once the index for [isArabic] is loaded (safe cheap check). */
+    fun isReady(isArabic: Boolean): Boolean =
+        (if (isArabic) arabicIndex else englishIndex) != null
+
     /** Warm both indexes off the main thread at service start. */
     fun preload(context: Context) {
         val appContext = context.applicationContext

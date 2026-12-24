@@ -353,4 +353,19 @@ object KeyboardPrefs {
     fun setFloatingScale(context: Context, scale: Float) {
         prefs(context).edit().putFloat(KEY_FLOATING_SCALE, scale.coerceIn(0.4f, 1f)).apply()
     }
+
+    private const val KEY_TRANSLATION_RECENT = "translation_recent_languages"
+
+    /** Last five translation languages, newest first (persisted). */
+    fun getRecentTranslationLanguages(context: Context): List<String> =
+        RecentLanguagePolicy.decode(prefs(context).getString(KEY_TRANSLATION_RECENT, ""))
+
+    fun recordTranslationLanguage(context: Context, code: String) {
+        val current = getRecentTranslationLanguages(context)
+        val updated = RecentLanguagePolicy.record(current, code)
+        if (updated == current) return
+        prefs(context).edit()
+            .putString(KEY_TRANSLATION_RECENT, RecentLanguagePolicy.encode(updated))
+            .apply()
+    }
 }

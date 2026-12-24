@@ -73,11 +73,20 @@ class LiquidGlassImeService : InputMethodService() {
     internal val handler = Handler(Looper.getMainLooper())
     internal val clipboardManager by lazy { getSystemService(CLIPBOARD_SERVICE) as ClipboardManager }
     private val clipboardChangeListener = ClipboardManager.OnPrimaryClipChangedListener {
-        // Silent like Gboard: no toast on plain copies (user: the feedback
-        // was polluting the notification area).
-        captureClipboardTextHistory(showFeedback = false)
+        // Clipboard work is offloaded to clipboardExecutor inside capture;
+        // the main thread only grabs the ClipData reference.
+        captureClipboardTextHistory(showFeedback = false, isNewCopy = true)
     }
     private var clipboardListenerRegistered = false
+    /** Clipboard text preprocessing is off the main thread; stale results drop. */
+    internal val clipboardExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "MOZERA-Clipboard").apply { isDaemon = true }
+    }
+    internal var clipboardCaptureRequestId = 0
+    /** In-memory clipboard history so typing never Base64-decodes prefs on main. */
+    @Volatile internal var clipboardEntriesCache: List<ClipboardEntry>? = null
+    /** Cached SHA-256 clipboard chip keys (hashing a huge prompt is not a key-path cost). */
+    internal val clipboardTextKeyCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val layoutChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == ACTION_START_VOICE) {
@@ -121,16 +130,10 @@ class LiquidGlassImeService : InputMethodService() {
                 if (button.text != label) button.text = label
             }
         }
-        // The keyboard must ALWAYS open on the letters page (user feedback
-        // 2026-12-23: resuming on ?123 or a leftover panel is unacceptable).
-        if (isSymbolsLayout || isSymbolsSecondPage || isClipboardPanelVisible ||
-            isTranslationLangSheetVisible || isEmojiPanelVisible
-        ) {
-            isSymbolsLayout = false
-            isSymbolsSecondPage = false
-            isClipboardPanelVisible = false
-            isTranslationLangSheetVisible = false
-            isEmojiPanelVisible = false
+        // The keyboard ALWAYS opens on the letters page with no transient
+        // panel left open. Only UI session state resets; language and all
+        // persistent settings stay untouched.
+        if (resetTransientInputState()) {
             handler.post { setInputView(onCreateInputView()) }
         }
         // Adaptive labels: resume cross-layer colour sampling on the live
@@ -144,9 +147,27 @@ class LiquidGlassImeService : InputMethodService() {
             clipboardListenerRegistered = true
         }
         // Snapshot the existing primary clip on every keyboard open. The
-        // capture method enforces the explicit Smart Clipboard opt-in and
-        // refuses sensitive editor fields; the listener alone only sees future changes.
-        captureClipboardTextHistory(showFeedback = false, forceImageImport = false)
+        // snapshot bypasses the isInputViewShown check because this callback
+        // runs BEFORE the view is shown (that check made screenshots copied
+        // while the keyboard was closed invisible on open). It still obeys
+        // the Smart Clipboard opt-in and refuses sensitive editors.
+        captureClipboardTextHistory(
+            showFeedback = false,
+            forceImageImport = false,
+            isNewCopy = false,
+            fromOpenSnapshot = true
+        )
+        // IME focus / clipboard access can become ready a moment after the
+        // view is shown; retry once (snapshot mode keeps stored timestamps).
+        handler.postDelayed({
+            if (isInputViewShown) {
+                captureClipboardTextHistory(
+                    showFeedback = false,
+                    forceImageImport = false,
+                    isNewCopy = false
+                )
+            }
+        }, 250L)
         if (pendingVoiceStart && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             pendingVoiceStart = false
             isVoicePanelVisible = false
@@ -164,6 +185,10 @@ class LiquidGlassImeService : InputMethodService() {
         dismissKeyPreview()
         HonorGlassBridge.stop()
         if (isTranslationPanelVisible) finishLiveTranslation()
+        // No background monitoring while the keyboard is closed.
+        screenshotObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
+        screenshotObserver = null
+        clipboardCaptureRequestId += 1
         if (clipboardListenerRegistered) {
             runCatching { clipboardManager.removePrimaryClipChangedListener(clipboardChangeListener) }
             clipboardListenerRegistered = false
@@ -171,11 +196,60 @@ class LiquidGlassImeService : InputMethodService() {
         super.onFinishInputView(finishingInput)
     }
 
+    /**
+     * Clears transient UI session state for a fresh keyboard open. Returns
+     * true when a panel/layout was open and the view must be rebuilt.
+     * Persistent settings and the last used language are never touched.
+     */
+    private fun resetTransientInputState(): Boolean {
+        val hadOpenUi = isSymbolsLayout || isSymbolsSecondPage ||
+            isClipboardPanelVisible || isTranslationPanelVisible ||
+            isTranslationLangSheetVisible || isEmojiPanelVisible ||
+            isStickerPanelVisible || isQuickSettingsVisible ||
+            isVoicePanelVisible || isTextEditSheetVisible
+        if (isTranslationPanelVisible) finishLiveTranslation()
+        isSymbolsLayout = false
+        isSymbolsSecondPage = false
+        isClipboardPanelVisible = false
+        isTranslationPanelVisible = false
+        isTranslationLangSheetVisible = false
+        isEmojiPanelVisible = false
+        isStickerPanelVisible = false
+        isQuickSettingsVisible = false
+        isVoicePanelVisible = false
+        isTextEditSheetVisible = false
+        isShiftActive = false
+        isCapsLock = false
+        translationInputField = null
+        translationStatusView = null
+        translationStatusLabel = null
+        translationDraft = ""
+        clipboardSearchQuery = null
+        clipboardSearchField = null
+        clipboardSearchRebuild = null
+        clipboardPendingMove = null
+        clipboardEditingSnippet = null
+        clipboardClearArmed = false
+        clipboardManageFolders = false
+        clipboardAddingFolder = false
+        stopInlineVoice(cancel = true)
+        return hadOpenUi
+    }
+
     @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
     override fun onCreate() {
         super.onCreate()
         // Warm the heavy indexes BEFORE the first keystroke ever needs them
         // (typing smoothness: no lazy build on the IME main thread).
+        clipboardExecutor.execute {
+            runCatching {
+                val prefs = getSharedPreferences(CLIPBOARD_PREFS, Context.MODE_PRIVATE)
+                val entries = readClipboardEntries(prefs)
+                entries.take(5).forEach { entry ->
+                    clipboardTextKeyCache[entry.text] = ClipboardSuggestionPolicy.textKey(entry.text)
+                }
+            }
+        }
         imageExecutor.execute {
             runCatching {
                 KeyboardDictionary.preload(this@LiquidGlassImeService)
@@ -318,7 +392,6 @@ class LiquidGlassImeService : InputMethodService() {
         }
     }
 
-    private val symbolRows = KeyboardSymbolLayouts.primary
     private val extraSymbolRows = KeyboardSymbolLayouts.secondary
     private var isSymbolsSecondPage = false
 
@@ -389,7 +462,7 @@ class LiquidGlassImeService : InputMethodService() {
         val suggestions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(2), dp(1), dp(2), dp(1))
+            setPadding(dp(4), dp(3), dp(4), dp(3))
         }
         // Explicit X to hide the clipboard suggestion (review note 3). Lives
         // next to the first slot and is visible only with a clipboard chip.
@@ -404,13 +477,13 @@ class LiquidGlassImeService : InputMethodService() {
         }
         suggestions.addView(
             dismissChip,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(1); rightMargin = dp(1) }
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply { leftMargin = dp(2); rightMargin = dp(2) }
         )
         clipboardDismissView = dismissChip
         repeat(4) {
             val chip = makeActionButton("") { }
             chip.visibility = View.GONE
-            chip.textSize = 13f
+            chip.textSize = 14f
             chip.setPadding(dp(10), dp(6), dp(10), dp(6))
             // One line, ellipsized, tall enough box — the strip must never
             // clip glyphs again ("نصه بس اللي ظاهر").
@@ -418,7 +491,7 @@ class LiquidGlassImeService : InputMethodService() {
             chip.ellipsize = android.text.TextUtils.TruncateAt.END
             chip.includeFontPadding = false
             chip.gravity = Gravity.CENTER
-            suggestions.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2); rightMargin = dp(2) })
+            suggestions.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply { leftMargin = dp(3); rightMargin = dp(3) })
             suggestionViews.add(chip)
         }
         suggestionScroll.addView(suggestions)
@@ -428,7 +501,7 @@ class LiquidGlassImeService : InputMethodService() {
         // في النص ما بين شريط التول بار"). A separate row changed the keyboard
         // height on every panel toggle → the up/down jumping + translation
         // flicker he reported. The bar height is fixed → zero movement.
-        topBar.addView(suggestionScroll, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+        topBar.addView(suggestionScroll, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
             leftMargin = dp(4)
             rightMargin = dp(4)
         })
@@ -515,7 +588,8 @@ class LiquidGlassImeService : InputMethodService() {
         }
 
         val activeRows = if (isSymbolsLayout) {
-            if (isSymbolsSecondPage) extraSymbolRows else symbolRows
+            if (isSymbolsSecondPage) extraSymbolRows
+            else KeyboardSymbolLayouts.primaryFor(currentLanguage.isArabic)
         } else KeyboardLanguages.rowsForStyle(currentLanguage, KeyboardPrefs.getKeyboardStyle(this))
 
         // Apply numeric-row and Arabic-digit preferences to the live keyboard.
@@ -837,11 +911,13 @@ class LiquidGlassImeService : InputMethodService() {
         val periodButton = makeKeyButton(".") {
             commitKeyboardText(".")
         }.apply { contentDescription = "نقطة"; textSize = 18f }
-        bottomRow.addView(symbolsButton, LinearLayout.LayoutParams(dp(54), ViewGroup.LayoutParams.MATCH_PARENT))
-        bottomRow.addView(commaEmojiButton, LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.MATCH_PARENT))
-        bottomRow.addView(languageButton, LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.MATCH_PARENT))
-        bottomRow.addView(spaceBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 3.2f))
-        bottomRow.addView(periodButton, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.MATCH_PARENT))
+        // Comfortable gaps: every key keeps a >=32dp touch width with clear
+        // space between neighbours, and Space keeps the largest share.
+        bottomRow.addView(symbolsButton, LinearLayout.LayoutParams(dp(50), ViewGroup.LayoutParams.MATCH_PARENT).apply { leftMargin = dp(2); rightMargin = dp(2) })
+        bottomRow.addView(commaEmojiButton, LinearLayout.LayoutParams(dp(38), ViewGroup.LayoutParams.MATCH_PARENT).apply { leftMargin = dp(2); rightMargin = dp(2) })
+        bottomRow.addView(languageButton, LinearLayout.LayoutParams(dp(38), ViewGroup.LayoutParams.MATCH_PARENT).apply { leftMargin = dp(2); rightMargin = dp(2) })
+        bottomRow.addView(spaceBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 3.4f).apply { leftMargin = dp(3); rightMargin = dp(3) })
+        bottomRow.addView(periodButton, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.MATCH_PARENT).apply { leftMargin = dp(2); rightMargin = dp(2) })
         bottomRow.addView(
             enterBtn,
             LinearLayout.LayoutParams(dp(KeyboardLayoutPolicy.ENTER_WIDTH_DP), ViewGroup.LayoutParams.MATCH_PARENT).apply {
@@ -1090,6 +1166,40 @@ class LiquidGlassImeService : InputMethodService() {
         Thread(task, "MOZERA-Suggestions").apply { isDaemon = true }
     }
     private var correctionRequestId = 0
+    /** Precomputed corrections for the word being typed (main-thread map). */
+    private val correctionPrefetch = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val correctionPrefetchInFlight: MutableSet<String> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
+    private val activeWordBuffer = StringBuilder()
+
+    private fun correctionCacheKey(word: String, isArabic: Boolean): String =
+        (if (isArabic) "ar:" else "en:") + word
+
+    /**
+     * Computes the correction for the word being typed on the autocorrect
+     * executor. On Space the result is already cached, so the word+boundary
+     * are committed together and never get rewritten later (the old async
+     * delete+recommit after Space could be reverted by the target app).
+     */
+    private fun prefetchCorrection(word: String) {
+        if (word.length < 3) return
+        if (isAutocorrectExcludedEditor() || !KeyboardPrefs.isAutocorrectEnabled(this)) return
+        if (word.any { it.isDigit() || it in "@._%+'-/" }) return
+        val isArabic = currentLanguage.isArabic
+        val key = correctionCacheKey(word, isArabic)
+        if (correctionPrefetch.containsKey(key) || !correctionPrefetchInFlight.add(key)) return
+        val appContext = applicationContext
+        correctionExecutor.execute {
+            runCatching {
+                if (!KeyboardDictionary.isReady(isArabic)) return@runCatching
+                val learned = PersonalLexiconStore.wordCandidatesNear(appContext, word)
+                val corrected = KeyboardDictionary.correctCached(word, isArabic, learned).orEmpty()
+                if (correctionPrefetch.size > 512) correctionPrefetch.clear()
+                correctionPrefetch[key] = corrected
+            }
+            correctionPrefetchInFlight.remove(key)
+        }
+    }
 
     private val wordAtEndPattern = Regex("[\\p{L}\\p{M}\\p{N}._%+'@-]+$")
     private val whitespacePattern = Regex("\\s+")
@@ -1286,10 +1396,11 @@ class LiquidGlassImeService : InputMethodService() {
             )
         }
         val prefs = getSharedPreferences(CLIPBOARD_PREFS, MODE_PRIVATE)
-        val latest = ClipboardHistoryCodec.decode(prefs.getString("text_history_v2", null).orEmpty())
+        val latest = readClipboardEntries(prefs)
+            .map { it.text }
             .firstOrNull { it.isNotBlank() && !before.trimEnd().endsWith(it.take(20)) }
             ?: return null
-        val key = ClipboardSuggestionPolicy.textKey(latest)
+        val key = clipboardTextKeyCache[latest] ?: ClipboardSuggestionPolicy.textKey(latest)
         if (!ClipboardSuggestionPolicy.shouldOffer(
                 key, consumed, smartClipboardEnabled = true,
                 active = clipboardChipActive, withinWindow = withinWindow
@@ -1360,7 +1471,11 @@ class LiquidGlassImeService : InputMethodService() {
             }.getOrNull()
             if (bm != null) clipboardThumbnailCache.put(imageName, bm)
             handler.post {
-                if (bm != null && clipboardChipImageName == imageName) {
+                if (bm == null) {
+                    if (clipboardChipThumbnailRequested == imageName) {
+                        clipboardChipThumbnailRequested = null
+                    }
+                } else if (clipboardChipImageName == imageName) {
                     clipboardChipThumbnail = bm
                     clipboardChipThumbnailName = imageName
                     updateSmartSuggestions()
@@ -1447,10 +1562,10 @@ class LiquidGlassImeService : InputMethodService() {
             chip.visibility = if (suggestion == null) View.GONE else View.VISIBLE
             if (index == mainIndex) {
                 chip.typeface = android.graphics.Typeface.DEFAULT_BOLD
-                chip.textSize = 14f
+                chip.textSize = 16f
             } else {
                 chip.typeface = android.graphics.Typeface.DEFAULT
-                chip.textSize = 13f
+                chip.textSize = 14.5f
             }
             // Lightweight tactile feedback on suggestion selection (user §6B).
             chip.setOnTouchListener { view, event ->
@@ -1506,6 +1621,7 @@ class LiquidGlassImeService : InputMethodService() {
                     }
                 } else {
                     val connection = currentInputConnection ?: return@setOnClickListener
+                    activeWordBuffer.setLength(0)
                     val isClipboardChip = selected.isClipboard()
                     val clipboardKey = selected.clipboardKey
                     // Retry guard: a previous failed attempt left part (or all)
@@ -1725,10 +1841,16 @@ class LiquidGlassImeService : InputMethodService() {
                     connection.getTextBeforeCursor(200, 0)?.toString()
                 }.getOrNull().orEmpty()
                 if (!current.endsWith(expected)) return@post
-                runCatching {
+                // Each edit has a Boolean result: only record/refresh when both
+                // edits were accepted; never run a compensating edit.
+                val deleted = runCatching {
                     connection.deleteSurroundingText(expected.length, 0)
+                }.getOrDefault(false)
+                if (!deleted) return@post
+                val committed = runCatching {
                     connection.commitText(corrected + boundary, 1)
-                }.onSuccess {
+                }.getOrDefault(false)
+                if (committed) {
                     correctionHistory.record(CorrectionEdit(typed, corrected, boundary))
                     updateSmartSuggestions()
                 }
@@ -1757,6 +1879,9 @@ class LiquidGlassImeService : InputMethodService() {
     }
 
     private fun commitKeyboardText(value: String) {
+        // Any new key press cancels a pending async correction so an older
+        // result can never rewrite newer text.
+        correctionRequestId += 1
         if (value.any { it.isLetter() }) {
             clipboardChipActive = false
             // Typing dismisses the visible text chip (image chips stay until
@@ -1787,16 +1912,53 @@ class LiquidGlassImeService : InputMethodService() {
                     KeyboardPrefs.isArabicHamzaNormalizationEnabled(this)
                 ) ArabicHamzaNormalizer.normalizeWord(typed) else typed
                 if (hamza != typed) {
-                    runCatching {
+                    activeWordBuffer.setLength(0)
+                    val deleted = runCatching {
                         connection.deleteSurroundingText(typed.length, 0)
-                        connection.commitText(hamza + value, 1)
-                    }.onSuccess {
-                        correctionHistory.record(CorrectionEdit(typed, hamza, value))
+                    }.getOrDefault(false)
+                    if (deleted) {
+                        val committed = runCatching {
+                            connection.commitText(hamza + value, 1)
+                        }.getOrDefault(false)
+                        if (committed) {
+                            correctionHistory.record(CorrectionEdit(typed, hamza, value))
+                        }
+                    } else {
+                        connection.commitText(value, 1)
                     }
                     return
                 }
                 if (KeyboardPrefs.isAutocorrectEnabled(this)) {
-                    // Commit the boundary NOW; dictionary correction runs off
+                    val isArabic = currentLanguage.isArabic
+                    val key = correctionCacheKey(typed, isArabic)
+                    val cached = correctionPrefetch.remove(key)
+                    activeWordBuffer.setLength(0)
+                    if (cached != null) {
+                        // Cache hit: apply word + boundary in ONE pass before
+                        // returning, so the boundary key never restores the
+                        // original typed word afterwards.
+                        if (cached.isNotEmpty() && cached != typed) {
+                            correctionRequestId += 1
+                            val deleted = runCatching {
+                                connection.deleteSurroundingText(typed.length, 0)
+                            }.getOrDefault(false)
+                            if (deleted) {
+                                val committed = runCatching {
+                                    connection.commitText(cached + value, 1)
+                                }.getOrDefault(false)
+                                if (committed) {
+                                    correctionHistory.record(CorrectionEdit(typed, cached, value))
+                                    updateSmartSuggestions()
+                                }
+                            } else {
+                                runCatching { connection.commitText(value, 1) }
+                            }
+                            return
+                        }
+                        connection.commitText(value, 1)
+                        return
+                    }
+                    // Cache miss: commit the boundary NOW; correction runs off
                     // the main thread and applies only if state still matches.
                     connection.commitText(value, 1)
                     requestAsyncCorrection(connection, typed, value)
@@ -1805,6 +1967,13 @@ class LiquidGlassImeService : InputMethodService() {
             }
         }
         connection.commitText(value, 1)
+        if (value.length == 1 && value[0].isLetter()) {
+            if (activeWordBuffer.length > 64) activeWordBuffer.setLength(0)
+            activeWordBuffer.append(value[0])
+            prefetchCorrection(activeWordBuffer.toString())
+        } else if (value.any { it.isWhitespace() || it in ".,!?؟،;:" }) {
+            activeWordBuffer.setLength(0)
+        }
     }
 
     private fun deleteKeyboardText() {
@@ -1848,6 +2017,13 @@ class LiquidGlassImeService : InputMethodService() {
             correctionHistory.clear()
         }
         correctionRequestId += 1
+        if (activeWordBuffer.isNotEmpty()) {
+            activeWordBuffer.setLength(activeWordBuffer.length - 1)
+            if (activeWordBuffer.length >= 3 && !isAutocorrectExcludedEditor()) {
+                // Refresh the cache for the shortened word.
+                prefetchCorrection(activeWordBuffer.toString())
+            }
+        }
         sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
     }
 
@@ -2679,8 +2855,11 @@ class LiquidGlassImeService : InputMethodService() {
         liveTranslationController = null
         correctionRequestId += 1
         suggestionRequestId += 1
+        clipboardCaptureRequestId += 1
         correctionExecutor.shutdownNow()
         suggestionExecutor.shutdownNow()
+        clipboardExecutor.shutdownNow()
+        imageExecutor.shutdownNow()
         stopInlineVoice(cancel = true)
         suggestionViews.clear()
         if (clipboardListenerRegistered) {

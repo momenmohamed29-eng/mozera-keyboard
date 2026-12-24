@@ -19,8 +19,6 @@ import com.google.mlkit.nl.translate.Translator
 import java.util.Locale
 
     internal fun LiquidGlassImeService.createTranslationLanguageSheet(): View {
-        // Capture the service: nested apply{} lambdas rebind `this`, and the
-        // extension label this@LiquidGlassImeService doesn't resolve here.
         val svc = this
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -44,53 +42,97 @@ import java.util.Locale
         }.apply { textSize = 16f }, LinearLayout.LayoutParams(dp(40), dp(40)))
         panel.addView(header)
 
+        val search = EditText(this).apply {
+            hint = "ابحث عن لغة…"
+            setSingleLine(true)
+            setTextColor(getColor(R.color.mozera_text_primary))
+            setHintTextColor(getColor(R.color.mozera_text_secondary))
+            textSize = 13f
+            setPadding(dp(9), 4, dp(9), 4)
+            background = glassKeyDrawable(false, false)
+            layoutDirection = if (currentLanguage.isArabic) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+        }
+        panel.addView(search, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)).apply {
+            topMargin = dp(4)
+            bottomMargin = dp(4)
+        })
+
         val source = translationLangSheetSource
         val current = if (source) translationSourceLanguage else translationTargetLanguage
         val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        translationLanguageCodes(source).forEach { code ->
-            val selected = code == current
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(46)
-                setPadding(dp(8), dp(5), dp(8), dp(5))
-                isClickable = true
-                isFocusable = true
-                background = glassKeyDrawable(false, false)
-                setOnClickListener {
-                    clearLiveComposition()
-                    if (source) {
-                        translationSourceLanguage = code
-                        KeyboardPrefs.setTranslationSource(svc, code)
-                    } else {
-                        translationTargetLanguage = code
-                        KeyboardPrefs.setTranslationTarget(svc, code)
+        val supported = translationLanguageCodes(source)
+        val recent = KeyboardPrefs.getRecentTranslationLanguages(svc)
+
+        fun populate(query: String) {
+            list.removeAllViews()
+            val ordered = RecentLanguagePolicy.ordered(
+                recent = recent,
+                all = supported,
+                query = query,
+                labelFor = { code -> translationSheetLabel(code) }
+            )
+            ordered.forEach { code ->
+                val selected = code == current
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(46)
+                    setPadding(dp(8), dp(5), dp(8), dp(5))
+                    isClickable = true
+                    isFocusable = true
+                    background = glassKeyDrawable(false, false)
+                    setOnClickListener {
+                        clearLiveComposition()
+                        if (source) {
+                            translationSourceLanguage = code
+                            KeyboardPrefs.setTranslationSource(svc, code)
+                        } else {
+                            translationTargetLanguage = code
+                            KeyboardPrefs.setTranslationTarget(svc, code)
+                        }
+                        KeyboardPrefs.recordTranslationLanguage(svc, code)
+                        isTranslationLangSheetVisible = false
+                        setInputView(onCreateInputView())
                     }
-                    isTranslationLangSheetVisible = false
-                    setInputView(onCreateInputView())
                 }
+                row.addView(TextView(this).apply {
+                    text = if (selected) "✓" else "  "
+                    textSize = 15f
+                    setTextColor(getColor(R.color.mozera_accent_soft))
+                }, LinearLayout.LayoutParams(dp(28), dp(32)))
+                row.addView(TextView(this).apply {
+                    text = translationSheetLabel(code)
+                    textSize = 14f
+                    setTextColor(getColor(R.color.mozera_text_primary))
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, dp(34), 1f))
+                list.addView(row, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(2) })
             }
-            row.addView(TextView(this).apply {
-                text = if (selected) "✓" else "  "
-                textSize = 15f
-                setTextColor(getColor(R.color.mozera_accent_soft))
-            }, LinearLayout.LayoutParams(dp(28), dp(32)))
-            row.addView(TextView(this).apply {
-                text = translationSheetLabel(code)
-                textSize = 14f
-                setTextColor(getColor(R.color.mozera_text_primary))
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            }, LinearLayout.LayoutParams(0, dp(34), 1f))
-            list.addView(row, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(2) })
+            if (ordered.isEmpty()) {
+                list.addView(TextView(this).apply {
+                    text = "لا توجد لغة بهذا الاسم."
+                    setTextColor(getColor(R.color.mozera_text_secondary))
+                    textSize = 12f
+                    setPadding(dp(8), dp(10), dp(8), dp(10))
+                })
+            }
         }
+        populate("")
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                populate(s?.toString().orEmpty())
+            }
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
         scroll.addView(list)
         panel.addView(
             scroll,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320))
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(300))
         )
         return panel
     }
@@ -132,6 +174,8 @@ import java.util.Locale
             } else oldSource
             KeyboardPrefs.setTranslationTarget(this, translationTargetLanguage)
             KeyboardPrefs.setTranslationSource(this, translationSourceLanguage)
+            KeyboardPrefs.recordTranslationLanguage(this, translationSourceLanguage)
+            KeyboardPrefs.recordTranslationLanguage(this, translationTargetLanguage)
             setInputView(onCreateInputView())
         }, LinearLayout.LayoutParams(dp(38), dp(34)))
         languageRow.addView(languageButton(translationLanguageLabel(translationTargetLanguage)) {
@@ -247,6 +291,8 @@ import java.util.Locale
         translationInputConnection = connection
         val resolvedSource = resolveTranslationSource(source)
         val resolvedTarget = resolveTranslationTarget(source)
+        KeyboardPrefs.recordTranslationLanguage(this, resolvedSource)
+        KeyboardPrefs.recordTranslationLanguage(this, resolvedTarget)
         // Gboard pass-through: translating into the same language is identity,
         // not an error — no red dot, no model call, no flicker.
         if (resolvedTarget == resolvedSource || resolvedTarget == "auto") {

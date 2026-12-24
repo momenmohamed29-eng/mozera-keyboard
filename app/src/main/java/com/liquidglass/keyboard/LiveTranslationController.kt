@@ -22,18 +22,44 @@ class LiveTranslationController(
     private val handler = Handler(Looper.getMainLooper())
     private val translators = mutableMapOf<String, Translator>()
     private var pending: Runnable? = null
+    private var timeout: Runnable? = null
     private var requestId = 0
     private var closed = false
+
+    companion object {
+        /** A stuck model/network call must never leave the UI "translating" forever. */
+        const val REQUEST_TIMEOUT_MS = 12_000L
+    }
+
+    private fun cancelTimeout() {
+        timeout?.let(handler::removeCallbacks)
+        timeout = null
+    }
+
+    private fun scheduleTimeout(id: Int) {
+        cancelTimeout()
+        val runnable = Runnable {
+            if (closed || id != requestId) return@Runnable
+            timeout = null
+            loadingKeys.clear()
+            latestWhileLoading.clear()
+            onError("انتهت مهلة الترجمة. تحقق من الاتصال ثم أعد المحاولة.")
+        }
+        timeout = runnable
+        handler.postDelayed(runnable, REQUEST_TIMEOUT_MS)
+    }
 
     fun request(text: String, source: String, target: String) {
         val id = ++requestId
         pending?.let(handler::removeCallbacks)
+        cancelTimeout()
         if (text.isBlank()) {
             onResult("")
             return
         }
         val task = Runnable {
             if (closed || id != requestId) return@Runnable
+            scheduleTimeout(id)
             if (source == "auto") {
                 val identifier = LanguageIdentification.getClient()
                 identifier.identifyLanguage(text)
@@ -41,6 +67,7 @@ class LiveTranslationController(
                         identifier.close()
                         if (closed || id != requestId) return@addOnSuccessListener
                         if (detected == "und") {
+                            cancelTimeout()
                             onError("اكتب جزءًا أوضح أو اختر لغة المصدر يدويًا.")
                         } else {
                             translateResolved(text, detected, target, id)
@@ -49,6 +76,7 @@ class LiveTranslationController(
                     .addOnFailureListener { error ->
                         identifier.close()
                         if (!closed && id == requestId) {
+                            cancelTimeout()
                             onError(error.localizedMessage ?: "تعذر اكتشاف لغة النص.")
                         }
                     }
@@ -78,12 +106,18 @@ class LiveTranslationController(
 
     private fun translateResolved(text: String, source: String, target: String, id: Int) {
         if (source == target) {
-            if (id == requestId) onError("لغة المصدر والهدف متطابقتان.")
+            if (id == requestId) {
+                cancelTimeout()
+                onError("لغة المصدر والهدف متطابقتان.")
+            }
             return
         }
         val key = "$source>$target"
         if (key in failedModelKeys) {
-            if (id == requestId) onError("تعذر تجهيز حزمة اللغة. اضغط إعادة المحاولة بعد عودة الإنترنت.")
+            if (id == requestId) {
+                cancelTimeout()
+                onError("تعذر تجهيز حزمة اللغة. اضغط إعادة المحاولة بعد عودة الإنترنت.")
+            }
             return
         }
         val translator = translators.getOrPut(key) {
@@ -119,6 +153,7 @@ class LiveTranslationController(
                 failedModelKeys.add(key)
                 val latest = latestWhileLoading.remove(key)
                 if (!closed && latest?.requestId == requestId) {
+                    cancelTimeout()
                     onError(error.localizedMessage ?: "تعذر تجهيز حزمة اللغة.")
                 }
             }
@@ -127,10 +162,14 @@ class LiveTranslationController(
     private fun translateWithReadyModel(text: String, translator: Translator, id: Int, key: String) {
         translator.translate(text)
             .addOnSuccessListener { translated ->
-                if (!closed && id == requestId) onResult(translated)
+                if (!closed && id == requestId) {
+                    cancelTimeout()
+                    onResult(translated)
+                }
             }
             .addOnFailureListener { error ->
                 if (!closed && id == requestId) {
+                    cancelTimeout()
                     failedModelKeys.add(key)
                     onError(error.localizedMessage ?: "تعذرت الترجمة.")
                 }
@@ -141,6 +180,7 @@ class LiveTranslationController(
         requestId++
         pending?.let(handler::removeCallbacks)
         pending = null
+        cancelTimeout()
     }
 
     fun close() {

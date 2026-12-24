@@ -58,61 +58,101 @@ import java.io.FileOutputStream
         showToolbarMessage("تم حفظ النص في الحافظة الذكية")
     }
 
-    internal fun LiquidGlassImeService.captureClipboardTextHistory(showFeedback: Boolean = true, forceImageImport: Boolean = false) {
-        if (!KeyboardPrefs.isSmartClipboardEnabled(this) || !isInputViewShown || isSensitiveEditor()) return
+    internal fun LiquidGlassImeService.readClipboardEntries(
+        prefs: android.content.SharedPreferences
+    ): List<ClipboardEntry> {
+        clipboardEntriesCache?.let { return it }
+        val decoded = decodeClipboardEntriesFromPrefs(prefs)
+        clipboardEntriesCache = decoded
+        return decoded
+    }
+
+    internal fun LiquidGlassImeService.decodeClipboardEntriesFromPrefs(
+        prefs: android.content.SharedPreferences
+    ): List<ClipboardEntry> {
+        val v3 = prefs.getString("text_history_v3", null)
+        if (v3 != null) return ClipboardHistoryCodec.decodeEntries(v3)
+        val v2 = prefs.getString("text_history_v2", null)
+        if (v2 != null) return ClipboardHistoryCodec.decodeEntries(v2)
+        return prefs.getString("text_history", "").orEmpty()
+            .split('|')
+            .filter { it.isNotBlank() }
+            .map { ClipboardEntry(it, 0L) }
+    }
+
+    internal fun LiquidGlassImeService.captureClipboardTextHistory(
+        showFeedback: Boolean = true,
+        forceImageImport: Boolean = false,
+        isNewCopy: Boolean = true,
+        fromOpenSnapshot: Boolean = false
+    ) {
+        if (!KeyboardPrefs.isSmartClipboardEnabled(this) ||
+            (!isInputViewShown && !fromOpenSnapshot) || isSensitiveEditor()
+        ) return
+        // Only the cheap ClipData handle is read here; text conversion,
+        // Base64/history work and image reading all run off the main thread.
         val clip = runCatching { clipboardManager.primaryClip }.getOrNull() ?: return
-        val firstItem = runCatching { clip.getItemAt(0) }.getOrNull()
-        val hasImageMime = (0 until (clip.description?.mimeTypeCount ?: 0)).any { index ->
-            clip.description?.getMimeType(index)?.startsWith("image/") == true
-        }
-        val imageUri = firstItem?.uri
+        val mimeTypes = (0 until (clip.description?.mimeTypeCount ?: 0))
+            .mapNotNull { index -> runCatching { clip.description?.getMimeType(index) }.getOrNull() }
+        val hasImageMime = mimeTypes.any { it.startsWith("image/") }
+        val imageUri = runCatching { clip.getItemAt(0)?.uri }.getOrNull()
+        val requestId = ++clipboardCaptureRequestId
         if (hasImageMime && imageUri != null) {
-            // Copying an image can read megabytes — off the main thread.
+            // Already stored (same URI and not forced): stay silent instead of
+            // showing a false "could not save" toast on every keyboard open.
+            if (!forceImageImport) {
+                val uriKey = imageUri.toString()
+                val previousUri = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
+                    .getString("last_clipboard_image_uri", null)
+                if (!ClipboardImageCapturePolicy.shouldCapture(uriKey, previousUri, false)) return
+            }
             imageExecutor.execute {
                 val saved = runCatching {
                     saveClipboardImage(imageUri, showFeedback, forceImageImport)
                 }.getOrDefault(false)
-                if (!saved) handler.post {
-                    showToolbarMessage("تعذر حفظ الصورة — امنح الكيبورد إذن الصور من الإعدادات.")
-                }
-                if (saved) {
-                    needsInputViewRefresh = true
-                    handler.post {
-                        if (isClipboardPanelVisible && isInputViewShown) {
-                            needsInputViewRefresh = false
-                            setInputView(onCreateInputView())
-                        }
+                handler.post {
+                    if (requestId != clipboardCaptureRequestId) return@post
+                    if (!saved) {
+                        showToolbarMessage("تعذر حفظ الصورة — امنح الكيبورد إذن الصور من الإعدادات.")
+                    } else if (isClipboardPanelVisible && isInputViewShown) {
+                        setInputView(onCreateInputView())
                     }
                 }
             }
             return
         }
 
-        val captured = (0 until clip.itemCount.coerceAtMost(8)).mapNotNull { index ->
-            runCatching { clip.getItemAt(index).coerceToText(this)?.toString()?.trim() }.getOrNull()
-                ?.takeIf { it.isNotBlank() && it.length <= 4000 }
-        }
-        if (captured.isEmpty()) return
-        val prefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
-        val encodedHistory = prefs.getString("text_history_v2", null)
-        val previous = if (encodedHistory != null) {
-            ClipboardHistoryCodec.decode(encodedHistory)
-        } else {
-            // One-time best-effort migration from the old delimiter-based history.
-            prefs.getString("text_history", "").orEmpty().split('|').filter { it.isNotBlank() }
-        }
-        val updated = ClipboardHistoryCodec.mergeLatest(captured, previous, limit = 30)
-        prefs.edit().putString("text_history_v2", ClipboardHistoryCodec.encode(updated)).apply()
-        clipboardChipActive = true
-        clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
-        clipboardChipImageName = null
-        // New copy event: refresh the strip so the clipboard chip appears.
-        handler.post { updateSmartSuggestions() }
-        if (isClipboardPanelVisible) {
-            needsInputViewRefresh = true
+        val captureContext = this
+        clipboardExecutor.execute {
+            val captured = (0 until clip.itemCount.coerceAtMost(8)).mapNotNull { index ->
+                runCatching {
+                    clip.getItemAt(index).coerceToText(captureContext)?.toString()?.trim()
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+            }
+            if (captured.isEmpty()) return@execute
+            val prefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
+            val previous = readClipboardEntries(prefs)
+            val updated = ClipboardHistoryCodec.mergeLatestEntries(
+                captured = captured,
+                previous = previous,
+                nowMs = System.currentTimeMillis(),
+                isNewCopy = isNewCopy
+            )
+            if (updated.isEmpty()) return@execute
+            prefs.edit()
+                .putString("text_history_v3", ClipboardHistoryCodec.encodeEntries(updated))
+                .apply()
+            clipboardEntriesCache = updated
+            clipboardTextKeyCache[updated.first().text] = ClipboardSuggestionPolicy.textKey(updated.first().text)
             handler.post {
+                if (requestId != clipboardCaptureRequestId) return@post
+                clipboardChipActive = true
+                clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
+                clipboardChipImageName = null
+                // New copy event / open snapshot: refresh the strip so the
+                // clipboard chip (including long text) appears.
+                updateSmartSuggestions()
                 if (isClipboardPanelVisible && isInputViewShown) {
-                    needsInputViewRefresh = false
                     setInputView(onCreateInputView())
                 }
             }
@@ -201,7 +241,8 @@ import java.io.FileOutputStream
                 setInputView(onCreateInputView())
             } else {
                 val historyPrefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
-                historyPrefs.edit().putString("text_history_v2", "").apply()
+                historyPrefs.edit().putString("text_history_v3", "").putString("text_history_v2", "").apply()
+                         clipboardEntriesCache = emptyList()
                 clipboardClearArmed = false
                 showToolbarMessage("تم مسح النسخ الحديثة. المحفوظة كما هي.")
                 setInputView(onCreateInputView())
@@ -358,9 +399,23 @@ import java.io.FileOutputStream
         val currentClip = if (clipboard.hasPrimaryClip()) {
             clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
         } else ""
+        val historyAllEntries = readClipboardEntries(historyPrefs)
+        val nowMs = System.currentTimeMillis()
+        fun timeLabel(copiedAtMs: Long): TextView = TextView(this).apply {
+            val formatted = ClipboardTimeFormatter.format(copiedAtMs, nowMs)
+            text = formatted
+            visibility = if (formatted.isEmpty()) View.GONE else View.VISIBLE
+            setTextColor(getColor(R.color.mozera_text_secondary))
+            textSize = 9.5f
+            maxLines = 1
+            gravity = Gravity.END
+            setPadding(dp(9), 0, dp(9), dp(4))
+            contentDescription = if (formatted.isEmpty()) null else "وقت النسخ: $formatted"
+        }
         var newestRendered = false
         if (currentClip.isNotBlank() && matches(currentClip)) {
             newestRendered = true
+            val currentTime = historyAllEntries.firstOrNull { it.text == currentClip.trim() }?.copiedAtMs ?: 0L
             val body = TextView(this).apply {
                 text = currentClip.take(160)
                 setTextColor(getColor(R.color.mozera_text_primary))
@@ -378,9 +433,9 @@ import java.io.FileOutputStream
             }
             actions.addView(iconBtn(R.drawable.ic_clip_pin, "حفظ في المحفوظة", onClick =  {
                 val items = (snippetPrefs.getStringSet("items", emptySet()) ?: emptySet()).toMutableSet()
-                items.add(currentClip.take(4000))
+                items.add(currentClip)
                 snippetPrefs.edit().putStringSet("items", items).apply()
-                ensureSnippetFolder(currentClip.take(4000))
+                ensureSnippetFolder(currentClip)
                 showToolbarMessage("تم حفظ النص في المحفوظة.")
                 setInputView(onCreateInputView())
             }), LinearLayout.LayoutParams(dp(32), dp(32)))
@@ -388,17 +443,20 @@ import java.io.FileOutputStream
                 orientation = LinearLayout.VERTICAL
                 addView(body)
                 addView(actions)
+                addView(timeLabel(currentTime), LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ))
             }
             panel.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
 
-        val historyAll = ClipboardHistoryCodec.decode(
-            historyPrefs.getString("text_history_v2", "").orEmpty()
-        )
-        val history = historyAll.filter { matches(it) && it != currentClip }
-            .let { if (clipboardSortNewest) it else it.reversed() }
+        val historyAll = historyAllEntries.map { it.text }
+        val historyEntries = historyAllEntries
+            .filter { item -> matches(item.text) && item.text != currentClip }
+            .let { list -> if (clipboardSortNewest) list else list.reversed() }
             .take(if (query.isEmpty()) 6 else 20)
-        history.forEach { entry ->
+        historyEntries.forEach { historyItem ->
+            val entry = historyItem.text
             newestRendered = true
             val body = TextView(this).apply {
                 text = entry.take(160)
@@ -424,16 +482,22 @@ import java.io.FileOutputStream
                 setInputView(onCreateInputView())
             }), LinearLayout.LayoutParams(dp(32), dp(32)))
             actions.addView(iconBtn(R.drawable.ic_clip_delete, "إزالة من النسخ الحديثة", onClick =  {
-                val kept = historyAll.filterNot { it == entry }
+                val keptEntries = historyAllEntries.filterNot { it.text == entry }
+                val kept = keptEntries.map { it.text }
                 historyPrefs.edit()
+                    .putString("text_history_v3", ClipboardHistoryCodec.encodeEntries(keptEntries))
                     .putString("text_history_v2", ClipboardHistoryCodec.encode(kept))
                     .apply()
+                clipboardEntriesCache = keptEntries
                 setInputView(onCreateInputView())
             }), LinearLayout.LayoutParams(dp(32), dp(32)))
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(body)
                 addView(actions)
+                addView(timeLabel(historyItem.copiedAtMs), LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ))
             }
             panel.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
@@ -480,7 +544,8 @@ import java.io.FileOutputStream
                             getColor(R.color.mozera_text_secondary)
                         )
                         contentDescription = "جاري تحميل صورة من الحافظة"
-                        setOnClickListener { insertClipboardImage(file) }
+                        tag = name
+                        setOnClickListener { insertClipboardImage(name) }
                     }
                     fun applyBitmap(bitmap: android.graphics.Bitmap) {
                         thumb.imageTintList = null
@@ -513,6 +578,8 @@ import java.io.FileOutputStream
                             }.getOrNull()
                             if (bm != null) clipboardThumbnailCache.put(file.name, bm)
                             thumb.post {
+                                // Never bind a late decode to a recycled/other tile.
+                                if (thumb.tag != name) return@post
                                 if (bm != null) applyBitmap(bm) else showBrokenPlaceholder()
                             }
                         }
@@ -531,7 +598,7 @@ import java.io.FileOutputStream
                             setInputView(onCreateInputView())
                         }), LinearLayout.LayoutParams(0, dp(30), 1f))
                     tileActions.addView(iconBtn(R.drawable.ic_clip_insert, "إدراج الصورة", onClick =  {
-                        insertClipboardImage(file)
+                        insertClipboardImage(name)
                     }), LinearLayout.LayoutParams(0, dp(30), 1f))
                     tileActions.addView(iconBtn(R.drawable.ic_clip_delete, "حذف الصورة", onClick =  {
                         val remaining = (historyPrefs.getStringSet("images", emptySet()) ?: emptySet())
@@ -818,7 +885,6 @@ import java.io.FileOutputStream
                 inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
             }
             android.graphics.BitmapFactory.decodeFile(file.absolutePath, options)
-                ?.takeUnless { isUniformBitmap(it) }
         }.getOrNull()
     }
 
@@ -950,7 +1016,6 @@ import java.io.FileOutputStream
             inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
         }
         android.graphics.BitmapFactory.decodeFile(path, options)
-            ?.takeUnless { isUniformBitmap(it) }
     }.getOrNull()
 
     /** Downsampled thumbnail loader for the clipboard image row. */
@@ -963,7 +1028,7 @@ import java.io.FileOutputStream
         }
         android.graphics.BitmapFactory.decodeFile(
             path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
-        )?.takeUnless { isUniformBitmap(it) }
+        )
     } catch (t: Throwable) { null }
 
     /** Insert a stored clipboard image into the focused field (FileProvider URI + commitContent). */
@@ -1053,10 +1118,15 @@ import java.io.FileOutputStream
                 .putString("last_clipboard_image_uri", source.toString())
                 .apply()
             clipboardThumbnailCache.remove(file.name)
-            clipboardChipActive = true
-            clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
-            clipboardChipImageName = file.name
-            handler.post { updateSmartSuggestions() }
+            handler.post {
+                clipboardChipActive = true
+                clipboardChipAtMs = android.os.SystemClock.elapsedRealtime()
+                clipboardChipImageName = file.name
+                updateSmartSuggestions()
+                if (isClipboardPanelVisible && isInputViewShown) {
+                    setInputView(onCreateInputView())
+                }
+            }
             if (showFeedback) showToolbarMessage("تم استيراد الصورة إلى الحافظة الذكية")
             true
         } catch (error: Exception) {
