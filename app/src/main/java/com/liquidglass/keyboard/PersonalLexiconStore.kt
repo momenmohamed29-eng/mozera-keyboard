@@ -183,27 +183,39 @@ internal object PersonalLexiconStore {
     }
 
     fun remove(context: Context, value: String) {
+        val snapshot: Map<String, PersonalEntry>
         synchronized(lock) {
             val entries = load(context)
             entries.remove(value)
             cached = entries
-            persist(context, entries)
+            snapshot = LinkedHashMap(entries)
+        }
+        persistExecutor.execute {
+            runCatching { persist(context, snapshot) }
         }
     }
 
     fun clear(context: Context) {
         synchronized(lock) {
             cached = mutableMapOf()
-            context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().remove(KEY_DATA).apply()
+        }
+        persistExecutor.execute {
+            runCatching {
+                context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit().remove(KEY_DATA).apply()
+            }
         }
     }
 
     fun clearPersonalData(context: Context) {
+        val snapshot: Map<String, PersonalEntry>
         synchronized(lock) {
             val retained = load(context).filterValues { it.kind == PersonalEntryKind.WORD }.toMutableMap()
             cached = retained
-            persist(context, retained)
+            snapshot = LinkedHashMap(retained)
+        }
+        persistExecutor.execute {
+            runCatching { persist(context, snapshot) }
         }
     }
 
