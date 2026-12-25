@@ -13,10 +13,11 @@ class CorrectionHistoryTest {
         history.record(CorrectionEdit("اطتر", "اكتر", " "))
         val undo = history.undo("انا اطتر اكتر ")
         // The editor text is "انا اطتر اكتر " after autocorrect — only the
-        // corrected word + boundary is removed, the original is restored.
+        // corrected word is removed (preserving the boundary), the original
+        // word plus its boundary is restored.
         assertNotNull(undo)
-        assertEquals("اكتر ".length, undo!!.deleteChars)
-        assertEquals("اطتر", undo.restoreText)
+        assertEquals("اكتر".length, undo!!.deleteChars)
+        assertEquals("اطتر ", undo.restoreText)
         assertEquals("اكتر", undo.edit.correctedWord)
     }
 
@@ -26,8 +27,8 @@ class CorrectionHistoryTest {
         history.record(CorrectionEdit("احمد", "أحمد", "،"))
         val undo = history.undo("مرحبا أحمد،")
         assertNotNull(undo)
-        assertEquals("أحمد،".length, undo!!.deleteChars)
-        assertEquals("احمد", undo.restoreText)
+        assertEquals("أحمد".length, undo!!.deleteChars)
+        assertEquals("احمد،", undo.restoreText)
     }
 
     @Test
@@ -59,7 +60,7 @@ class CorrectionHistoryTest {
         history.record(CorrectionEdit("اول", "أول", " "))
         history.record(CorrectionEdit("تاني", "ثاني", " "))
         val firstUndo = history.undo("اول أول ثاني ")
-        assertEquals("تاني", firstUndo!!.restoreText)
+        assertEquals("تاني ", firstUndo!!.restoreText)
         assertTrue(history.peek()?.correctedWord == "أول")
     }
 }

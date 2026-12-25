@@ -45,9 +45,14 @@ internal class CorrectionHistory(private val limit: Int = 8) {
             return null
         }
         edits.removeLast()
+        // Delete only the corrected word (not the boundary), and restore the
+        // original typed word WITH its original boundary so trailing punctuation
+        // (space, comma, etc.) is preserved. The previous implementation deleted
+        // both the corrected word and the boundary, which caused the original
+        // trailing space/punctuation to be lost.
         return CorrectionUndo(
-            deleteChars = replaced.length,
-            restoreText = edit.typedWord,
+            deleteChars = edit.correctedWord.length,
+            restoreText = edit.typedWord + edit.boundary,
             edit = edit
         )
     }
