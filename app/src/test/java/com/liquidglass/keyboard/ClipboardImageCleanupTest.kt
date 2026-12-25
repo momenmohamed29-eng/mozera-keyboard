@@ -57,20 +57,41 @@ class ClipboardImageCleanupTest {
         return "${bytes.size}:$sha"
     }
 
-    private fun storedSet(key: String): Set<String> =
-        prefs.getStringSet(key, mutableSetOf()).orEmpty().toSet()
+    private fun storedSet(
+        key: String,
+        source: FakeSharedPreferences = prefs
+    ): Set<String> =
+        source.getStringSet(key, mutableSetOf()).orEmpty().toSet()
+
+    private fun migrations(
+        source: FakeSharedPreferences = prefs
+    ): Map<String, Long> =
+        ClipboardImagePersistence.parseTimestampMigrations(
+            source.getStringSet(ClipboardImagePersistence.KEY_TIMESTAMP_MIGRATIONS, mutableSetOf<String>())
+        )
+
+    private fun failingWriter(file: File, timestampMs: Long): Boolean = false
+
+    private fun reloadPrefs(): FakeSharedPreferences = FakeSharedPreferences().also {
+        it.values.putAll(prefs.values)
+    }
 
     private fun cleanup(
         nowMs: Long,
         durationHours: Int,
-        protectedNames: Set<String> = emptySet()
+        protectedNames: Set<String> = emptySet(),
+        timestampWriter: (File, Long) -> Boolean = { file, timestampMs ->
+            file.setLastModified(timestampMs)
+        },
+        targetPrefs: FakeSharedPreferences = prefs
     ): ClipboardImagePersistence.CleanupOutcome =
         ClipboardImagePersistence.cleanupExpired(
-            prefs,
+            targetPrefs,
             directory,
             nowMs,
             durationHours,
-            protectedNames
+            protectedNames,
+            timestampWriter
         )
 
     @Test
@@ -337,6 +358,246 @@ class ClipboardImageCleanupTest {
         assertFalse(outcome.changed)
         assertTrue(expired.exists())
         assertEquals(setOf(expired.name), storedSet(ClipboardImagePersistence.KEY_IMAGES))
+    }
+
+    @Test
+    fun successfulFileMigrationPersistsTimestampWithoutFallbackMetadata() {
+        val now = 10_000 * hour
+        val legacy = File(directory, "legacy.png").apply { writeBytes(pngBytes) }
+        assertTrue(legacy.setLastModified(0L))
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(legacy.name)
+
+        val outcome = cleanup(now, 168)
+
+        assertTrue(outcome.changed)
+        assertTrue(outcome.removedImages.isEmpty())
+        assertEquals(now, legacy.lastModified())
+        assertTrue(migrations().isEmpty())
+        assertEquals(0, prefs.commitCount)
+    }
+
+    @Test
+    fun failedSetLastModifiedMigrationUsesDurableMetadata() {
+        val now = 10_000 * hour
+        val legacy = File(directory, "legacy.png").apply { writeBytes(pngBytes) }
+        assertTrue(legacy.setLastModified(0L))
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(legacy.name)
+
+        val outcome = cleanup(now, 168, timestampWriter = ::failingWriter)
+
+        assertTrue(outcome.changed)
+        assertTrue(outcome.removedImages.isEmpty())
+        assertTrue(legacy.exists())
+        assertEquals(0L, legacy.lastModified())
+        assertEquals(mapOf(legacy.name to now), migrations())
+        assertEquals(
+            setOf("${legacy.name}|$now"),
+            storedSet(ClipboardImagePersistence.KEY_TIMESTAMP_MIGRATIONS)
+        )
+        assertEquals(1, prefs.commitCount)
+    }
+
+    @Test
+    fun writerReportingSuccessWithoutPersistingFallsBackToMetadata() {
+        val now = 10_000 * hour
+        val legacy = File(directory, "legacy.png").apply { writeBytes(pngBytes) }
+        assertTrue(legacy.setLastModified(0L))
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(legacy.name)
+
+        val outcome = cleanup(now, 168, timestampWriter = { _, _ -> true })
+
+        assertTrue(outcome.changed)
+        assertEquals(0L, legacy.lastModified())
+        assertEquals(mapOf(legacy.name to now), migrations())
+    }
+
+    @Test
+    fun repeatedCleanupDoesNotRenewFallbackTimestamp() {
+        val now = 10_000 * hour
+        val legacy = File(directory, "legacy.png").apply { writeBytes(pngBytes) }
+        assertTrue(legacy.setLastModified(0L))
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(legacy.name)
+        cleanup(now, 168, timestampWriter = ::failingWriter)
+        assertEquals(1, prefs.commitCount)
+
+        val second = cleanup(now + 10 * hour, 168, timestampWriter = ::failingWriter)
+
+        assertFalse(second.changed)
+        assertTrue(second.removedImages.isEmpty())
+        assertTrue(legacy.exists())
+        assertEquals(1, prefs.commitCount)
+        assertEquals(mapOf(legacy.name to now), migrations())
+    }
+
+    @Test
+    fun fallbackTimestampSurvivesRestartAndExpiresFromOriginalTime() {
+        val now = 10_000 * hour
+        val legacy = File(directory, "legacy.png").apply { writeBytes(pngBytes) }
+        assertTrue(legacy.setLastModified(0L))
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(legacy.name)
+        cleanup(now, 168, timestampWriter = ::failingWriter)
+
+        val reloaded = reloadPrefs()
+        val beforeExpiry = cleanup(
+            now + 167 * hour, 168, timestampWriter = ::failingWriter, targetPrefs = reloaded
+        )
+
+        assertFalse(beforeExpiry.changed)
+        assertTrue(legacy.exists())
+        assertEquals(mapOf(legacy.name to now), migrations(reloaded))
+
+        val afterExpiry = cleanup(
+            now + 169 * hour, 168, timestampWriter = ::failingWriter, targetPrefs = reloaded
+        )
+
+        assertEquals(setOf(legacy.name), afterExpiry.removedImages)
+        assertFalse(legacy.exists())
+        assertTrue(storedSet(ClipboardImagePersistence.KEY_IMAGES, reloaded).isNullOrEmpty())
+        assertTrue(migrations(reloaded).isEmpty())
+    }
+
+    @Test
+    fun stableTimestampAfterRestartWhenMigrationStillCannotWriteFile() {
+        val now = 10_000 * hour
+        val legacy = File(directory, "legacy.png").apply { writeBytes(pngBytes) }
+        assertTrue(legacy.setLastModified(0L))
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(legacy.name)
+        cleanup(now, 168, timestampWriter = ::failingWriter)
+
+        val reloaded = reloadPrefs()
+        val outcome = cleanup(
+            now + 5 * hour, 168, timestampWriter = ::failingWriter, targetPrefs = reloaded
+        )
+
+        assertFalse(outcome.changed)
+        assertEquals(mapOf(legacy.name to now), migrations(reloaded))
+        assertEquals(0, reloaded.commitCount)
+        assertTrue(legacy.exists())
+    }
+
+    @Test
+    fun expiredMigratedLegacyImageStaysRemovedOnRepeatedCleanup() {
+        val now = 10_000 * hour
+        val legacy = File(directory, "legacy.png").apply { writeBytes(pngBytes) }
+        assertTrue(legacy.setLastModified(0L))
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(legacy.name)
+        cleanup(now, 168, timestampWriter = ::failingWriter)
+
+        val first = cleanup(now + 169 * hour, 168)
+
+        assertEquals(setOf(legacy.name), first.removedImages)
+        assertFalse(legacy.exists())
+        assertTrue(migrations().isEmpty())
+        val commitsAfterRemoval = prefs.commitCount
+
+        val second = cleanup(now + 200 * hour, 168)
+
+        assertTrue(second.removedImages.isEmpty())
+        assertFalse(second.changed)
+        assertEquals(commitsAfterRemoval, prefs.commitCount)
+        assertTrue(storedSet(ClipboardImagePersistence.KEY_IMAGES).isNullOrEmpty())
+    }
+
+    @Test
+    fun validLegacyImageIsKeptWhenBothTimestampWritesFail() {
+        val now = 10_000 * hour
+        val legacy = File(directory, "legacy.png").apply { writeBytes(pngBytes) }
+        assertTrue(legacy.setLastModified(0L))
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(legacy.name)
+        prefs.commitResult = false
+
+        val outcome = cleanup(now, 168, timestampWriter = ::failingWriter)
+
+        assertFalse(outcome.changed)
+        assertTrue(outcome.removedImages.isEmpty())
+        assertTrue(legacy.exists())
+        assertTrue(migrations().isEmpty())
+        assertEquals(setOf(legacy.name), storedSet(ClipboardImagePersistence.KEY_IMAGES))
+        assertEquals(0, prefs.commitCount)
+    }
+
+    @Test
+    fun retryAfterFailedMetadataCommitKeepsSameNormalizedTimestamp() {
+        val now = 10_000 * hour
+        val legacy = File(directory, "legacy.png").apply { writeBytes(pngBytes) }
+        assertTrue(legacy.setLastModified(0L))
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(legacy.name)
+        prefs.commitResult = false
+        cleanup(now, 168, timestampWriter = ::failingWriter)
+
+        val retry = cleanup(now + 10 * hour, 168, timestampWriter = ::failingWriter)
+
+        assertFalse(retry.changed)
+        assertTrue(migrations().isEmpty())
+        assertTrue(legacy.exists())
+
+        prefs.commitResult = true
+        val recovered = cleanup(now + 20 * hour, 168, timestampWriter = ::failingWriter)
+
+        assertTrue(recovered.changed)
+        assertEquals(mapOf(legacy.name to now), migrations())
+        assertTrue(legacy.exists())
+    }
+
+    @Test
+    fun fallbackMetadataIsRemovedWhenImageIsDeleted() {
+        val now = 10_000 * hour
+        val legacy = File(directory, "legacy.png").apply { writeBytes(pngBytes) }
+        assertTrue(legacy.setLastModified(0L))
+        val valid = createImage("valid.png", now - hour, pngBytes + byteArrayOf(1))
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(legacy.name, valid.name)
+        cleanup(now, 168, timestampWriter = ::failingWriter)
+        assertEquals(setOf(legacy.name), migrations().keys)
+
+        assertTrue(ClipboardImagePersistence.deleteImage(prefs, directory, legacy.name))
+
+        assertFalse(legacy.exists())
+        assertTrue(migrations().isEmpty())
+        assertEquals(
+            setOf(valid.name),
+            storedSet(ClipboardImagePersistence.KEY_IMAGES)
+        )
+    }
+
+    @Test
+    fun pinnedMigratedLegacyImageStillExpires() {
+        val now = 10_000 * hour
+        val legacy = File(directory, "legacy.png").apply { writeBytes(pngBytes) }
+        assertTrue(legacy.setLastModified(0L))
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(legacy.name)
+        prefs.values[ClipboardImagePersistence.KEY_PINNED] = setOf(legacy.name)
+        cleanup(now, 168, timestampWriter = ::failingWriter)
+
+        val outcome = cleanup(now + 169 * hour, 168)
+
+        assertEquals(setOf(legacy.name), outcome.removedImages)
+        assertFalse(legacy.exists())
+        assertTrue(storedSet(ClipboardImagePersistence.KEY_PINNED).isNullOrEmpty())
+        assertTrue(migrations().isEmpty())
+    }
+
+    @Test
+    fun protectedMigratedLegacyImageIsKeptThenRemovedWithMetadata() {
+        val now = 10_000 * hour
+        val legacy = File(directory, "legacy.png").apply { writeBytes(pngBytes) }
+        assertTrue(legacy.setLastModified(0L))
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(legacy.name)
+        cleanup(now, 168, timestampWriter = ::failingWriter)
+
+        val protectedOutcome = cleanup(
+            now + 169 * hour, 168, protectedNames = setOf(legacy.name)
+        )
+
+        assertFalse(protectedOutcome.changed)
+        assertTrue(protectedOutcome.removedImages.isEmpty())
+        assertTrue(legacy.exists())
+        assertEquals(mapOf(legacy.name to now), migrations())
+
+        val finalOutcome = cleanup(now + 170 * hour, 168)
+
+        assertEquals(setOf(legacy.name), finalOutcome.removedImages)
+        assertFalse(legacy.exists())
+        assertTrue(migrations().isEmpty())
     }
 
     /** In-memory SharedPreferences used only to exercise production persistence logic. */
