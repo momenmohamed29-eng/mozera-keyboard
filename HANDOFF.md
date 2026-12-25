@@ -2,7 +2,9 @@ MOZERA MISSION HANDOFF REPORT
 =============================
 
 Current Branch: freebuff/mozera-repairs
-Current HEAD SHA: 68b03ccaa5d923e2878aafd79a6fad0600a42b5b (Batch 10.1 implementation checkpoint)
+Current Code Checkpoint SHA: 68b03ccaa5d923e2878aafd79a6fad0600a42b5b (Batch 10.1 implementation commit)
+Current Documentation Commit SHA: 20bbf88e8627ea44f86e0824f56b6c0dce6fac56 (Batch 10.1 documentation commit)
+Current Branch HEAD SHA: 20bbf88e8627ea44f86e0824f56b6c0dce6fac56
 Mission Start: December 2026
 
 ---
@@ -507,9 +509,47 @@ Verification:
 - NOT VERIFIED ON DEVICE OR EMULATOR: no physical device or emulator; no
   instrumentation tests run. No previously open item was closed.
 
-Limitation: if both the file timestamp and the SharedPreferences commit fail
-(e.g. storage failure), the normalized timestamp exists only in process memory
-until a later retry persists it. After a process restart with storage still
-failing, migration retries from the legacy file time; the image stays valid
-and is never deleted for this failure.
+Remaining timestamp limitation (Batch 10.1; documented precisely in Batch 10.2):
+Timestamp migration has two durable persistence paths: (1) writing the
+normalized timestamp to the image file with setLastModified() plus read-back
+verification, and (2) committing it to SharedPreferences under
+KEY_TIMESTAMP_MIGRATIONS (`image_timestamp_migrations`). Behavior by case:
+- A. Normal successful persistence (verified file stamp, or successful
+  SharedPreferences commit): the timestamp stays stable across cleanup
+  operations and application restarts, and expiry counts from the original
+  normalized time.
+- B. File timestamp write fails, SharedPreferences commit succeeds: the stored
+  metadata keeps the timestamp stable across cleanups and application
+  restarts.
+- C. BOTH durable persistence paths fail: the normalized timestamp is kept
+  only in the in-memory transientTimestampFallbacks map. This gives retry
+  stability inside the same process only. It does not survive process
+  termination or application restart. If both durable paths keep failing after
+  a restart, the timestamp can be recalculated from the legacy file timestamp,
+  so timestamp renewal is still theoretically possible under this exceptional
+  double-persistence-failure condition. This is not a fully solved edge case.
+Safety that still holds in every case: a valid image is not deleted merely
+because timestamp persistence failed; migration is not marked complete when
+both durable paths fail (`changed` stays false); pinned, in-use, preview and
+insertion protections are unchanged.
+
+
+TAKEOVER UPDATE — 2026-12-25 (Buffy, batch 10.2)
+-----------------------------------------------
+
+Documentation-only correction (no production code or tests changed):
+- Branch: freebuff/mozera-repairs
+- Starting HEAD for Batch 10.2: 20bbf88e8627ea44f86e0824f56b6c0dce6fac56
+- Code checkpoint (Batch 10.1 implementation commit):
+  68b03ccaa5d923e2878aafd79a6fad0600a42b5b
+- Header fields now separate the implementation checkpoint
+  (Current Code Checkpoint SHA), the Batch 10.1 documentation commit
+  (Current Documentation Commit SHA) and the branch HEAD at the start of this
+  batch (Current Branch HEAD SHA). The Batch 10.2 documentation-only commit is
+  a new tip on top of 20bbf88e; run `git rev-parse HEAD` for the exact tip.
+- Documented the remaining Batch 10.1 timestamp limitation accurately in this
+  file and MOZERA_REPAIR_TRACKER.md (cases A/B/C above).
+- Historical Batch 9, Batch 10 and Batch 10.1 records are preserved.
+- Protected untracked paths preserved untouched: dist/,
+  docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/.
 
