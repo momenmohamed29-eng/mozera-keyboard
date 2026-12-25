@@ -2,7 +2,7 @@ MOZERA MISSION HANDOFF REPORT
 =============================
 
 Current Branch: freebuff/mozera-repairs
-Current HEAD SHA: 3a7bb4a3 (Batch 9 code checkpoint)
+Current HEAD SHA: 68b03ccaa5d923e2878aafd79a6fad0600a42b5b (Batch 10.1 implementation checkpoint)
 Mission Start: December 2026
 
 ---
@@ -444,4 +444,72 @@ Remaining open work (unchanged / not closed in this batch):
 - Suggestion bar device visual verification (clipping, swipe, click) and the
   fixed 16dp chip-width reserve approximation noted above.
 - All earlier open repair groups and device-verification requirements remain.
+
+
+TAKEOVER UPDATE — 2026-12-25 (Buffy, batch 10.1)
+-----------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- Starting HEAD (Batch 10): a7a2cf770c5a9e7650d59876a8c9a4b1d7b0dab6
+- Batch 10.1 implementation + tests commit:
+  68b03ccaa5d923e2878aafd79a6fad0600a42b5b
+- This documentation update is a separate commit on top of 68b03cca and is
+  the branch tip; run `git rev-parse HEAD` for the exact tip SHA.
+- Pushed fast-forward to origin/freebuff/mozera-repairs; no force, no amend,
+  no history rewrite.
+- Protected untracked paths preserved untouched: dist/,
+  docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/.
+
+Fixed in 68b03cca — legacy image timestamp migration when
+File.setLastModified() fails:
+- Root cause: cleanupExpired() ignored the setLastModified() result and set
+  stampedLegacy = true anyway. If the write failed, the file kept its legacy
+  mtime and the next cleanup normalized it to a new "now" again, renewing the
+  image's effective age and reporting a migration that never persisted.
+- Timestamp write is now verified: setLastModified() must return true and
+  file.lastModified() must equal the normalized timestamp.
+- Durable fallback: normalized timestamps are stored in SharedPreferences key
+  `image_timestamp_migrations` ("name|timestampMs" in mozera_smart_clipboard),
+  committed only when the file write fails or does not read back. Later
+  cleanups and process restarts read this timestamp first, so it stays stable
+  and expiry counts from the original time.
+- Migration is reported as completed only after the file stamp verified or
+  the metadata commit succeeded. If both fail, changed stays false, the image
+  is kept (never deleted for a metadata failure), no fresh timestamp is
+  invented on in-process retries (transient retry memory is not the durable
+  record), and a later cleanup retries persistence.
+- Fallback metadata is pruned when images are deleted, evicted, reconciled
+  away, expired or missing. Pinned, in-use, preview and insertion protections
+  are unchanged; pinned images still expire.
+- Injectable timestampWriter seam lets tests simulate failed file stamps
+  without OS permission tricks.
+
+Tests:
+- ClipboardImageCleanupTest: +12 (total class 25), covering successful and
+  failed setLastModified, writer that reports success without persisting,
+  durable metadata, repeated cleanup, reload/restart, stable timestamp after
+  restart, expired legacy stays removed, both-writes-fail keeps valid image,
+  retry keeps same timestamp, metadata removed on delete/expiry, pinned
+  legacy expiry, protected image retained then removed.
+- Total suite: 507 tests, 0 failures, 0 errors, 0 skipped.
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: 507 tests, 0 failures,
+  0 errors, 0 skipped
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors,
+  53 warnings
+- assembleDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL
+- APK SHA-256: f5a77c322beec013f0fa2d8b43b9092929fc9135d076535b87f2aa0858d7e928
+- GitHub Actions run: pending at the time of this docs commit; inspect the
+  workflow run for the final HEAD on freebuff/mozera-repairs.
+- NOT VERIFIED ON DEVICE OR EMULATOR: no physical device or emulator; no
+  instrumentation tests run. No previously open item was closed.
+
+Limitation: if both the file timestamp and the SharedPreferences commit fail
+(e.g. storage failure), the normalized timestamp exists only in process memory
+until a later retry persists it. After a process restart with storage still
+failing, migration retries from the legacy file time; the image stays valid
+and is never deleted for this failure.
 
