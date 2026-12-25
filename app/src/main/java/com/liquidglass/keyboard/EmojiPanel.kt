@@ -14,7 +14,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 
-    internal fun LiquidGlassImeService.createEmojiPanel(): View {
+    internal fun LiquidGlassImeService.createEmojiPanel(targetHeightPx: Int = 0): View {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(2), dp(5), dp(2), dp(4))
@@ -85,7 +85,21 @@ import android.widget.TextView
         val gridScroll = ScrollView(this).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_NEVER
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(224))
+            // Fill the remaining height after the heading, category row and
+            // footer. When a captured keyboard height is available the panel
+            // root's height is fixed by the caller, so weight=1f distributes
+            // the leftover space. Otherwise fall back to the original dp(224)
+            // so the panel still renders before the first measurement.
+            layoutParams = if (targetHeightPx > 0) {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            } else {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(224))
+            }
+            // Safety floor: never let the grid area collapse to zero or
+            // negative when the captured keyboard height is small (e.g. a
+            // large key-height preference). weight=1f normally derives this,
+            // but the floor guards the edge case.
+            minimumHeight = dp(1)
         }
         val grid = GridLayout(this).apply {
             columnCount = 8

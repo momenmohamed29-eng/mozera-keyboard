@@ -95,6 +95,14 @@ class LiquidGlassImeService : InputMethodService() {
     @Volatile internal var clipboardPrimaryClipLoading = false
     /** Cached SHA-256 clipboard chip keys (hashing a huge prompt is not a key-path cost). */
     internal val clipboardTextKeyCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /**
+     * Captured height (in pixels) of the standard keyboard view. Read once
+     * from the IME window's decor view after the first layout and reused by
+     * the clipboard panel and emoji panel so they fill the same area without
+     * resizing the IME window. Zero until the first successful measurement.
+     */
+    @Volatile internal var capturedKeyboardHeightPx = 0
+
     private val layoutChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == ACTION_START_VOICE) {
@@ -193,6 +201,9 @@ class LiquidGlassImeService : InputMethodService() {
     override fun onWindowShown() {
         super.onWindowShown()
         isImeSessionActive = true
+        // Capture the keyboard height once after the window is shown (the
+        // decor view is measured by then). Reused by clipboard/emoji panels.
+        handler.post { captureKeyboardHeight() }
         // Re-evaluate eligible image sources on every window show and refresh
         // the strip once the views exist (an early import may have finished
         // before onCreateInputView created the suggestion strip).
@@ -261,6 +272,21 @@ class LiquidGlassImeService : InputMethodService() {
         clipboardAddingFolder = false
         stopInlineVoice(cancel = true)
         return hadOpenUi
+    }
+
+    /**
+     * Captures the keyboard's actual available height (in pixels) from the
+     * IME window's decor view. Called once after the first layout pass so
+     * the clipboard panel and emoji panel can reuse the same geometry
+     * without resizing the IME window.
+     */
+    private fun captureKeyboardHeight() {
+        if (capturedKeyboardHeightPx > 0) return
+        val imeWindow = getWindow()?.window ?: return
+        val measured = imeWindow.decorView.height
+        if (measured > 0) {
+            capturedKeyboardHeightPx = measured
+        }
     }
 
     /** Schedule a single, coalesced full-view rebuild. Returns true if a
@@ -534,13 +560,28 @@ class LiquidGlassImeService : InputMethodService() {
         applyFloatingWindow()
         val keyHeightDp = KeyboardPrefs.getKeyHeightDp(this)
 
+        // When a panel (clipboard or emoji) replaces the keyboard, lock the
+        // root's height to the captured keyboard height so the IME window
+        // does not resize with the panel's content. Padding is cleared so the
+        // panel fills the entire captured area (it carries its own padding).
+        // Before the first measurement (captured == 0) keep WRAP_CONTENT and
+        // the normal padding so the panel falls back to its original behaviour.
+        val panelVisible = isClipboardPanelVisible || isEmojiPanelVisible
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                if (panelVisible && capturedKeyboardHeightPx > 0) {
+                    capturedKeyboardHeightPx
+                } else {
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                }
             )
-            setPadding(dp(6), dp(6), dp(6), dp(8))
+            if (panelVisible && capturedKeyboardHeightPx > 0) {
+                setPadding(0, 0, 0, 0)
+            } else {
+                setPadding(dp(6), dp(6), dp(6), dp(8))
+            }
             // Honor liquid glass: the HnLiquidGlassMaterial on this root IS
             // the surface (real backdrop refraction through layerBackdrop) —
             // keep the window clear so the material shows instead of being
@@ -687,19 +728,57 @@ class LiquidGlassImeService : InputMethodService() {
             root.addView(createQuickSettingsPanel())
         }
         if (isClipboardPanelVisible) {
-            root.addView(
-                createClipboardPanel(),
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            // The clipboard panel replaces the whole keyboard (Gboard-style),
+            // so it must fill exactly the area the keyboard would occupy. When
+            // a captured height is available the root is locked to that height
+            // (see above) and weight=1f makes the panel fill it without
+            // resizing the IME window. Before the first measurement fall back
+            // to WRAP_CONTENT so the panel still shows.
+            if (capturedKeyboardHeightPx > 0) {
+                root.addView(
+                    createClipboardPanel(),
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+                    )
                 )
-            )
+            } else {
+                root.addView(
+                    createClipboardPanel(),
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
         }
         if (!isClipboardPanelVisible) {
             if (isVoicePanelVisible) {
                 root.addView(createVoicePanel())
             }
             if (isEmojiPanelVisible) {
-                root.addView(createEmojiPanel())
+                // The emoji panel keeps the top bar and fills the remaining
+                // keyboard area. When a captured height is available the root
+                // is locked to that height and weight=1f distributes the
+                // leftover space after the top bar, so the IME window does not
+                // resize. Inside, the grid uses weight=1f (targetHeightPx > 0)
+                // to fill the leftover after heading/category/footer. Before
+                // the first measurement fall back to WRAP_CONTENT and dp(224).
+                if (capturedKeyboardHeightPx > 0) {
+                    root.addView(
+                        createEmojiPanel(capturedKeyboardHeightPx),
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+                        )
+                    )
+                } else {
+                    root.addView(
+                        createEmojiPanel(0),
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    )
+                }
             } else if (isStickerPanelVisible) {
             val stickerPanel = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1086,6 +1165,12 @@ class LiquidGlassImeService : InputMethodService() {
             root.addView(createFloatingBottomBar())
         }
         updateSmartSuggestions()
+
+        // Capture the keyboard's actual available height once, after the
+        // first layout pass. This value is used by the clipboard panel and
+        // emoji panel so they fill the same area without resizing the IME
+        // window.
+        handler.post { captureKeyboardHeight() }
 
         // One-handed dock (repair group 4): shrink the keyboard to a screen
         // side with a chevron to restore full width — Gboard-style.
