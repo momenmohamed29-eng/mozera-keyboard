@@ -296,3 +296,152 @@ Remaining:
 - Clipboard image preview pipeline was not changed in this batch; blank preview work remains.
 - Translation compact area, floating/one-handed bounds, contextual emoji suggestions, functional settings search, and four most-used rows remain partially implemented.
 - No physical device or emulator verification was performed.
+
+TAKEOVER UPDATE — 2026-12-25 (Buffy, batch 10)
+---------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- Batch 10 implementation + tests checkpoint HEAD: 26551a50b4a4a9dbf6a143063783214cb165de9b
+- Previous HEAD: 5d2c99545647ac63baa140cd246108c3b211e4db
+- Remote before push: origin/freebuff/mozera-repairs = 5d2c9954; pushed fast-forward
+  to 26551a50 (no force, no merge/rebase).
+- Documentation update (HANDOFF.md + MOZERA_REPAIR_TRACKER.md) is the final
+  commit on top of 26551a50 and is pushed to the same branch. Final local and
+  remote HEAD equal that documentation commit; check `git rev-parse HEAD`.
+- Protected untracked paths preserved untouched: dist/,
+  docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/.
+
+Implemented in 26551a50 (production wiring verified in code):
+1. Configurable clipboard retention settings:
+   - KeyboardPrefs keys `clipboard_text_retention_hours` (default 72) and
+     `clipboard_image_retention_hours` (default 168).
+   - MainActivity tools section has two existing-style choice dialogs
+     (0/6/24/72/168/720 hours; 0 = no automatic expiry) and an info row.
+   - Every production decode, capture, panel display and cleanup path reads the
+     configured values instead of defaultDurationHours().
+   - Sanitization: missing, wrong-typed (corrupt), negative or > 8760 hours fall
+     back to the type default. 0 is explicit "do not expire automatically".
+   - Changing a setting re-evaluates existing stored entries on later reads,
+     display and cleanup, not only new captures.
+   - Legacy text/image entries (zero/negative timestamp) and corrupt future
+     timestamps are pinned to now once and persisted/stamped, so they are not
+     retained forever. Small future skew (<=5 min) is accepted. Expiry cutoff
+     is clamped and uses Long hour math to avoid overflow.
+   - Exact boundary (age == retention) is kept; 1 ms older is expired.
+2. Actual cleanup of expired clipboard data:
+   - Text: ClipboardTextHistoryPolicy reads v3/v2/legacy, applies configured
+     retention, normalizes legacy timestamps, rewrites v3 + v2 together and
+     removes the legacy key. Writes happen only when entries expired or
+     timestamps migrated. Cleanup reads/writes run on clipboardExecutor;
+     deletion and clear-all writes are serialized on the same single thread.
+   - Images: ClipboardImagePersistence.cleanupExpired runs on imageExecutor
+     under clipboardImageStorageLock, coalesced on keyboard open and panel
+     build. Removes expired/missing names from images, image_hash_bindings,
+     image_hashes and pinned_images, clears last_clipboard_image_uri when
+     images are removed, commits preferences first, then deletes files and
+     orphans. Pinned state never preserves an expired image. No hashing or
+     preference writes occur when nothing expired/missing.
+   - In-use protection: cleanup skips names currently inserting, accepted for
+     insertion within the last 5 minutes, or with an active preview decode
+     (PreviewDecodeOrchestrator.activeFileNames). A skipped expired image is
+     removed on a later cleanup pass.
+   - Legacy/future image file mtimes are pinned to now once so images get a
+     normal retention window rather than living forever.
+3. Type-aware deletion (replaces always-true canDelete):
+   - ClipboardTypePolicy.contentTypeOf + deleteDecision(type, identifier,
+     storedTexts, storedImages) returns ALLOWED / UNSUPPORTED_TYPE /
+     INVALID_IDENTIFIER / NOT_STORED.
+   - Text delete requires an exact stored text entry and rejects identifiers
+     matching a stored image name. It rewrites v3+v2 and removes legacy, so
+     the entry cannot come back on reload; similar text is preserved.
+   - Image delete requires a safe plain file name (no path traversal/control
+     chars) present in stored images; it removes file, preview/chip state,
+     last-insert entry, bindings/hashes and pinned reference only. Other types
+     (unknown/null, OTHER) are rejected explicitly.
+4. Emoji repeat lifecycle:
+   - EmojiRepeatStatePolicy defines session state; openEmojiPanel() starts a
+     fresh session, closeEmojiPanel()/ABC clears it while restoring the saved
+     previous language, resetTransientInputState/onFinishInputView/panel
+     switches clear it, applyLanguageSwitch clears it, ordinary panel rebuilds
+     preserve a valid current emoji.
+   - Repeat buttons are disabled (alpha 0.4) when no valid current emoji exists
+     and the click handler safely no-ops without a visible panel, active input
+     session or current emoji.
+   - ×3/×5/×10 preserved; each selection or repeat operation increments
+     frequency by exactly 1 (fresh persisted counts are read to avoid overwrite).
+5. Suggestion bar:
+   - Removed Batch 9's width-based hiding of chips (it made extra suggestions
+     unreachable). All up-to-8 slots stay in the HorizontalScrollView with
+     swipe navigation and independent clicks.
+   - Strip width is now taken from the measured container and refreshed via a
+     one-shot OnLayoutChangeListener; each chip maxWidth is bounded from that
+     measured width using SuggestionBarLayoutPolicy.chipMaxWidthPx so one long
+     suggestion ellipsizes instead of stretching the row.
+   - Remaining limitation: horizontal reserve (16dp) is a fixed padding/margin
+     allowance rather than per-chip measurement; fittingCount/visibleCount
+     helpers remain tested policy functions but production no longer hides by
+     count; clipping/scroll/tap behavior is not device-verified.
+
+Files changed in 26551a50 (21):
+- app/src/main/java/com/liquidglass/keyboard/ClipboardImageInsertionPolicy.kt
+- app/src/main/java/com/liquidglass/keyboard/ClipboardImagePersistence.kt
+- app/src/main/java/com/liquidglass/keyboard/ClipboardPanel.kt
+- app/src/main/java/com/liquidglass/keyboard/ClipboardRetentionPolicy.kt
+- app/src/main/java/com/liquidglass/keyboard/ClipboardTextHistoryPolicy.kt (new)
+- app/src/main/java/com/liquidglass/keyboard/ClipboardTypePolicy.kt
+- app/src/main/java/com/liquidglass/keyboard/EmojiPanel.kt
+- app/src/main/java/com/liquidglass/keyboard/EmojiRepeatStatePolicy.kt (new)
+- app/src/main/java/com/liquidglass/keyboard/KeyboardPrefs.kt
+- app/src/main/java/com/liquidglass/keyboard/LiquidGlassImeService.kt
+- app/src/main/java/com/liquidglass/keyboard/MainActivity.kt
+- app/src/main/java/com/liquidglass/keyboard/PreviewDecodeOrchestrator.kt
+- app/src/main/java/com/liquidglass/keyboard/SuggestionBarLayoutPolicy.kt
+- app/src/main/java/com/liquidglass/keyboard/TranslationPanel.kt
+- app/src/test/java/com/liquidglass/keyboard/ClipboardImageCleanupTest.kt (new)
+- app/src/test/java/com/liquidglass/keyboard/ClipboardRetentionPolicyTest.kt
+- app/src/test/java/com/liquidglass/keyboard/ClipboardTextHistoryPolicyTest.kt (new)
+- app/src/test/java/com/liquidglass/keyboard/ClipboardTypePolicyTest.kt
+- app/src/test/java/com/liquidglass/keyboard/EmojiRepeatStatePolicyTest.kt (new)
+- app/src/test/java/com/liquidglass/keyboard/PreviewDecodeOrchestratorTest.kt
+- app/src/test/java/com/liquidglass/keyboard/SuggestionBarLayoutPolicyTest.kt
+Documentation commit also changes HANDOFF.md and MOZERA_REPAIR_TRACKER.md.
+
+Tests added (+50; total 495, 0 failures/errors/skipped):
+- ClipboardRetentionPolicyTest: 19 (configured text/image durations, invalid
+  settings, boundary, legacy/future/negative timestamps, overflow).
+- ClipboardTypePolicyTest: 11 (content type mapping, stored-type delete
+  decisions, path traversal, cross-type protection, unsupported/unknown).
+- ClipboardTextHistoryPolicyTest: 7 (format precedence, legacy migration,
+  cleanup persistence, setting changes on existing entries, delete reload).
+- ClipboardImageCleanupTest: 13 (valid/no-write, expired file+prefs cleanup,
+  pinned expired, protected in-use, missing/stale refs, legacy/future mtime,
+  zero duration, shared hash, unsafe names, delete traversal/removal, failed
+  commit) using real temp files + in-memory SharedPreferences.
+- EmojiRepeatStatePolicyTest: 9 (open/select/repeat/close/reopen, rebuild,
+  language switch, input end, no-selection, frequency increment semantics).
+- PreviewDecodeOrchestratorTest: +1 (activeFileNames in-flight tracking).
+- SuggestionBarLayoutPolicyTest: +3 (chipMaxWidthPx, fittingCount, edge cases).
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: 495 tests, 0 failures,
+  0 errors, 0 skipped
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors,
+  53 warnings
+- assembleDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL
+- APK: app/build/outputs/apk/debug/app-debug.apk SHA-256
+  93a32f2cb5de0e1709ff5625c9a627b6eda0fc6444237f9bdf067cde38ab439d
+- GitHub Actions run 51862388478 for 26551a50: completed, conclusion success
+  https://github.com/momenmohamed29-eng/mozera-keyboard/actions/runs/51862388478
+- Instrumentation tests: none run. No physical device or emulator available;
+  no Android runtime verification was performed.
+
+Remaining open work (unchanged / not closed in this batch):
+- Clipboard image preview redesign / blank preview pipeline.
+- Contextual emoji suggestions, functional settings search, four-row most-used
+  emoji UI, translation compact area, floating/one-handed bounds redesign.
+- Suggestion bar device visual verification (clipping, swipe, click) and the
+  fixed 16dp chip-width reserve approximation noted above.
+- All earlier open repair groups and device-verification requirements remain.
+
