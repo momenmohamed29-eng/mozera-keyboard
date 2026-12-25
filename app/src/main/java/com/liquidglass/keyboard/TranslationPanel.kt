@@ -217,9 +217,12 @@ import java.util.Locale
         languageRow.addView(statusLabel, LinearLayout.LayoutParams(dp(62), dp(32)))
         languageRow.addView(languageButton("×") {
             finishLiveTranslation()
+            liveTranslationController?.close()
+            liveTranslationController = null
             isTranslationPanelVisible = false
             translationStatusView = null
             translationStatusLabel = null
+            translationInputField = null
             setInputView(onCreateInputView())
         }, LinearLayout.LayoutParams(dp(32), dp(32)))
         panel.addView(languageRow)
@@ -314,8 +317,9 @@ import java.util.Locale
         val controller = liveTranslationController ?: LiveTranslationController(
             this,
             onResult = { translated ->
-                if (isTranslationPanelVisible && currentInputConnection === connection &&
-                    translationInputConnection === connection
+                val activeConnection = translationInputConnection
+                if (isTranslationPanelVisible && activeConnection != null &&
+                    currentInputConnection === activeConnection
                 ) {
                     translationStatusView?.apply {
                         text = "●"
@@ -327,7 +331,7 @@ import java.util.Locale
                         visibility = View.GONE
                     }
                     translationErrorNotified = false
-                    runCatching { connection.setComposingText(translated, 1) }
+                    runCatching { activeConnection.setComposingText(translated, 1) }
                 }
             },
             onError = { message ->
