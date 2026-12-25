@@ -1,8 +1,8 @@
 MOZERA MISSION HANDOFF REPORT
 =============================
 
-Current Branch: freebuff/b6adbb248c1ac4b565dc335e
-Current HEAD SHA: eddf2f90dbb80ff35b0941f1513a794a0fa710a7
+Current Branch: freebuff/mozera-repairs
+Current HEAD SHA: 6e42513df5060ae5341338b73c7d560dd39b567f
 Mission Start: December 2026
 
 ---
@@ -177,3 +177,44 @@ Remaining:
   measurement before claiming Gboard parity.
 - Clipboard, emoji, translation, advanced suggestion bar, floating/one-handed,
   and visual consistency work remains.
+
+---
+
+TAKEOVER UPDATE — 2026-12-25 (Buffy, batch 2)
+---------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- HEAD before this batch: 6e42513df5060ae5341338b73c7d560dd39b567f
+
+Validated:
+- Nemotron tip 6b68697f is an ancestor of HEAD (fast-forward integration intact).
+- Working tree has only the expected untracked paths: dist/, docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/.
+- Undo execution path reviewed: deleteSurroundingText(deleteChars, 0) then commitText(restoreText, 1).
+  Deleting correctedWord + boundary and restoring typedWord + boundary is correct for the real
+  editor state (corrected word replaced the typed word, boundary stays at cursor). The earlier
+  Nemotron variant (delete correctedWord only) would delete the wrong trailing chars and is wrong.
+
+Implemented this batch:
+1. Height capture state guard extended to also skip when isTranslationLangSheetVisible is true
+   (LiquidGlassImeService.kt). Prevents the language sheet geometry being captured as stable height.
+2. Height capture timing made robust: added requestKeyboardHeightCapture() which captures
+   immediately and, if the decor view is not yet measured, registers a one-shot
+   OnGlobalLayoutListener to capture on the first layout pass instead of relying solely on
+   handler.post. Both onCreateInputView and onWindowShown call sites updated.
+3. Genuine regression tests for CorrectionHistory (CorrectionHistoryTest.kt): 14 new tests
+   covering space, comma, period, exclamation, question mark, Arabic comma, semicolon, colon,
+   Arabic question mark boundaries, empty boundary, cursor-moved null, boundary mismatch null,
+   multi-punctuation loop, and no-duplication round-trip. Each test simulates the caller's
+   editor mutation and asserts the exact resulting text. Test count: 381 -> 395.
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 395 tests, 0 failures, 0 errors
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors
+
+Remaining:
+- Translation panel lifecycle/layout, emoji search/delete/frequent-use/multilingual matching,
+  advanced suggestion bar, floating/one-handed, visual consistency remain open and device-unverified.
+- Instrumentation tests not run (no emulator/device, androidx.test not cached).
+- Gboard height parity not claimed (no device measurement).

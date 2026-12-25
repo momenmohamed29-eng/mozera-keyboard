@@ -63,4 +63,123 @@ class CorrectionHistoryTest {
         assertEquals("تاني ", firstUndo!!.restoreText)
         assertTrue(history.peek()?.correctedWord == "أول")
     }
+
+    // Genuine regression tests: each verifies that applying the undo plan to
+    // beforeCursor yields exactly typedWord + boundary in place of
+    // correctedWord + boundary, for a range of single-char boundaries, with no
+    // dropped or duplicated boundary.
+    private fun assertUndoRoundTrip(
+        typed: String,
+        corrected: String,
+        boundary: String,
+        prefix: String
+    ) {
+        val history = CorrectionHistory()
+        history.record(CorrectionEdit(typed, corrected, boundary))
+        val beforeCursor = prefix + corrected + boundary
+        val undo = history.undo(beforeCursor)
+        assertNotNull(undo)
+        val expectedDelete = (corrected + boundary).length
+        assertEquals(expectedDelete, undo!!.deleteChars)
+        assertEquals(typed + boundary, undo.restoreText)
+        val after = beforeCursor.dropLast(undo.deleteChars) + undo.restoreText
+        assertEquals(prefix + typed + boundary, after)
+    }
+
+    @Test
+    fun undoPreservesSpaceBoundaryRoundTrip() {
+        assertUndoRoundTrip("teh", "the", " ", "hello ")
+    }
+
+    @Test
+    fun undoPreservesCommaBoundaryRoundTrip() {
+        assertUndoRoundTrip("hello", "helo", ",", "say ")
+    }
+
+    @Test
+    fun undoPreservesPeriodBoundaryRoundTrip() {
+        assertUndoRoundTrip("done", "don", ".", "all ")
+    }
+
+    @Test
+    fun undoPreservesExclamationBoundaryRoundTrip() {
+        assertUndoRoundTrip("wow", "wo", "!", "oh ")
+    }
+
+    @Test
+    fun undoPreservesQuestionMarkBoundaryRoundTrip() {
+        assertUndoRoundTrip("what", "wat", "?", "")
+    }
+
+    @Test
+    fun undoPreservesArabicCommaBoundaryRoundTrip() {
+        assertUndoRoundTrip("احمد", "أحمد", "،", "مرحبا ")
+    }
+
+    @Test
+    fun undoPreservesSemicolonBoundaryRoundTrip() {
+        assertUndoRoundTrip("a", "b", ";", "x ")
+    }
+
+    @Test
+    fun undoPreservesColonBoundaryRoundTrip() {
+        assertUndoRoundTrip("key", "ky", ":", "map ")
+    }
+
+    @Test
+    fun undoPreservesArabicQuestionMarkBoundaryRoundTrip() {
+        assertUndoRoundTrip("لماذا", "لما", "؟", "")
+    }
+
+    @Test
+    fun undoNoDuplicationWhenBoundaryPresent() {
+        val history = CorrectionHistory()
+        history.record(CorrectionEdit("teh", "the", " "))
+        val before = "hello the "
+        val undo = history.undo(before)!!
+        val after = before.dropLast(undo.deleteChars) + undo.restoreText
+        assertEquals("hello teh ", after)
+        assertTrue(after.endsWith("teh "))
+        assertTrue(!after.endsWith("teh  "))
+    }
+
+    @Test
+    fun undoReturnsNullWhenCursorMoved() {
+        val history = CorrectionHistory()
+        history.record(CorrectionEdit("teh", "the", " "))
+        assertNull(history.undo("hello the  extra"))
+        assertNull(history.peek())
+    }
+
+    @Test
+    fun undoReturnsNullOnBoundaryMismatch() {
+        val history = CorrectionHistory()
+        history.record(CorrectionEdit("teh", "the", " "))
+        assertNull(history.undo("hello the,"))
+    }
+
+    @Test
+    fun undoHandlesEmptyBoundary() {
+        val history = CorrectionHistory()
+        history.record(CorrectionEdit("teh", "the", ""))
+        val before = "hello the"
+        val undo = history.undo(before)
+        assertNotNull(undo)
+        assertEquals("the".length, undo!!.deleteChars)
+        assertEquals("teh", undo.restoreText)
+        val after = before.dropLast(undo.deleteChars) + undo.restoreText
+        assertEquals("hello teh", after)
+    }
+
+    @Test
+    fun undoPreservesMultiplePunctuationBoundaries() {
+        for (b in listOf(".", ",", "!", "?", "،", "؟", ";", ":")) {
+            val history = CorrectionHistory()
+            history.record(CorrectionEdit("w", "x", b))
+            val before = "pre x" + b
+            val undo = history.undo(before)!!
+            val after = before.dropLast(undo.deleteChars) + undo.restoreText
+            assertEquals("pre w" + b, after)
+        }
+    }
 }

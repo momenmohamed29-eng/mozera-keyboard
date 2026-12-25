@@ -105,6 +105,7 @@ class LiquidGlassImeService : InputMethodService() {
     // DEBUG-only: global layout observation state (no production effect).
     @Volatile private var heightDebugGlobalLayoutRegistered = false
     @Volatile private var heightDebugLastLoggedHeight = -1
+    @Volatile private var keyboardHeightCaptureListenerRegistered = false
 
     private val layoutChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -208,7 +209,7 @@ class LiquidGlassImeService : InputMethodService() {
         // Capture the keyboard height once after the window is shown (the
         // decor view is measured by then). Reused by clipboard/emoji panels.
         if (HeightDebug.enabled()) HeightDebug.log("onWindowShown.scheduleCapture (site=onWindowShown)", this)
-        handler.post { captureKeyboardHeight() }
+        handler.post { requestKeyboardHeightCapture() }
         if (HeightDebug.enabled()) HeightDebug.log("onWindowShown.end", this, HeightDebug.windowSnapshot(this, window?.window, inputRootRef?.get()))
         // DEBUG-only: observe first layout completion (observation only).
         if (HeightDebug.enabled() && !heightDebugGlobalLayoutRegistered) {
@@ -326,9 +327,9 @@ class LiquidGlassImeService : InputMethodService() {
         if (KeyboardPrefs.isFloatingMode(this) ||
             KeyboardPrefs.getOneHandMode(this) != OneHandModePolicy.OFF ||
             isClipboardPanelVisible || isEmojiPanelVisible ||
-            isTranslationPanelVisible || isVoicePanelVisible ||
-            isQuickSettingsVisible || isStickerPanelVisible ||
-            isTextEditSheetVisible
+            isTranslationPanelVisible || isTranslationLangSheetVisible ||
+            isVoicePanelVisible || isQuickSettingsVisible ||
+            isStickerPanelVisible || isTextEditSheetVisible
         ) {
             if (HeightDebug.enabled()) HeightDebug.log("capture.skipped (state guard)", this)
             return
@@ -347,6 +348,38 @@ class LiquidGlassImeService : InputMethodService() {
         } else {
             if (HeightDebug.enabled()) HeightDebug.log("capture.not-stored (measured<=0)", this)
         }
+    }
+
+    /**
+     * Request a keyboard-height capture, retrying on the next layout pass when
+     * the decor view is not yet measured. This avoids relying solely on
+     * handler.post, which can fire before the first layout completes and leave
+     * capturedKeyboardHeightPx at 0 (which then makes panels fall back to
+     * WRAP_CONTENT geometry).
+     */
+    private fun requestKeyboardHeightCapture() {
+        if (capturedKeyboardHeightPx > 0) return
+        captureKeyboardHeight()
+        if (capturedKeyboardHeightPx > 0) return
+        if (keyboardHeightCaptureListenerRegistered) return
+        val dv = window?.window?.decorView ?: return
+        keyboardHeightCaptureListenerRegistered = true
+        dv.viewTreeObserver.addOnGlobalLayoutListener(
+            object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
+                override fun onGlobalLayout() {
+                    if (capturedKeyboardHeightPx > 0) {
+                        dv.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                        keyboardHeightCaptureListenerRegistered = false
+                        return
+                    }
+                    captureKeyboardHeight()
+                    if (capturedKeyboardHeightPx > 0) {
+                        dv.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                        keyboardHeightCaptureListenerRegistered = false
+                    }
+                }
+            }
+        )
     }
 
     /** Schedule a single, coalesced full-view rebuild. Returns true if a
@@ -1234,7 +1267,7 @@ class LiquidGlassImeService : InputMethodService() {
         // emoji panel so they fill the same area without resizing the IME
         // window.
         if (HeightDebug.enabled()) HeightDebug.log("onCreateInputView.scheduleCapture (site=onCreateInputView)", this)
-        handler.post { captureKeyboardHeight() }
+        handler.post { requestKeyboardHeightCapture() }
 
         // One-handed dock (repair group 4): shrink the keyboard to a screen
         // side with a chevron to restore full width — Gboard-style.
