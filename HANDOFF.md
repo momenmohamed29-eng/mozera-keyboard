@@ -180,6 +180,32 @@ Remaining:
 
 ---
 
+TAKEOVER UPDATE — 2026-12-25 (Buffy, batch 4-7)
+---------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- HEAD: a766ae1f37e01f3994c680f4d066e396e00bbcd3
+- Previous HEAD: 80b1438a21886438ec0317db554825d96c774366
+
+Implemented:
+1. Emoji search + delete + frequency recents (Batch 4):
+   - EmojiPanel.kt: added search EditText, delete on long-press, frequency-tracked recents.
+   - EmojiSearchPolicy.kt: new pure policy for multilingual keyword matching.
+   - EmojiSearchPolicyTest.kt: 8 JVM tests.
+   - LiquidGlassImeService.kt: added emojiSearchQuery state.
+2. PersonalLexiconStore off main thread (Batch 5):
+   - remove/clear/clearPersonalData now persist via persistExecutor.
+3. Translation controller lifecycle (Batch 6):
+   - TranslationPanel.kt: close controller on panel close; dynamic connection in callbacks.
+4. Transient state reset on finish (Batch 7):
+   - LiquidGlassImeService.kt: resetTransientInputState in onFinishInputView.
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest: BUILD SUCCESSFUL (403 tests, 0 failures)
+- lintDebug: BUILD SUCCESSFUL, 0 errors
+
 TAKEOVER UPDATE — 2026-12-25 (Buffy, batch 2)
 ---------------------------------------------
 
