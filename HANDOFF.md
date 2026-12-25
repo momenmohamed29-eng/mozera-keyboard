@@ -2,7 +2,7 @@ MOZERA MISSION HANDOFF REPORT
 =============================
 
 Current Branch: freebuff/mozera-repairs
-Current HEAD SHA: 6e42513df5060ae5341338b73c7d560dd39b567f
+Current HEAD SHA: 3a7bb4a3 (Batch 9 code checkpoint)
 Mission Start: December 2026
 
 ---
@@ -268,3 +268,31 @@ Remaining:
   advanced suggestion bar, floating/one-handed, visual consistency remain open and device-unverified.
 - Instrumentation tests not run (no emulator/device, androidx.test not cached).
 - Gboard height parity not claimed (no device measurement).
+
+
+TAKEOVER UPDATE — 2026-12-25 (Buffy, batch 9)
+---------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- Code checkpoint HEAD: 3a7bb4a3
+- Remote: behind local by the Batch 3-9 commits; push pending.
+
+Implemented this batch:
+1. GitHub Actions workflow now triggers on freebuff/mozera-repairs, runs compileDebugKotlin, testDebugUnitTest, lintDebug, and assembleDebug, and uploads the debug APK with 7-day retention.
+2. Clipboard retention is enforced for text history during decode, capture, and image tiles during display.
+3. Type-aware deletion guards are connected to text and image deletion paths.
+4. Emoji ABC restores the language saved when the emoji panel opened.
+5. Emoji panel now includes a frequently-used category and repeat buttons (×3/×5/×10) using EmojiRepeatPolicy.
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 445 tests, 0 failures
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors
+- assembleDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL
+
+Remaining:
+- Suggestion bar width-based visible count is wired but still uses a fixed chip width estimate.
+- Clipboard image preview pipeline was not changed in this batch; blank preview work remains.
+- Translation compact area, floating/one-handed bounds, contextual emoji suggestions, functional settings search, and four most-used rows remain partially implemented.
+- No physical device or emulator verification was performed.

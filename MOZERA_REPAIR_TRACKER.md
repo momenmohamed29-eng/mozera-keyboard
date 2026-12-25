@@ -347,3 +347,13 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Added pure policies: `ClipboardRetentionPolicy` (per-type durations text/image/other + expiry), `ClipboardTypePolicy` (type-aware deletion keys), `SuggestionBarLayoutPolicy` (visible count by width + scroll/in-place), `EmojiRepeatPolicy` (×3/×5/×10), `EmojiFrequencyPolicy` (frequency ordering/encode/decode), `EmojiHeadingPolicy` (localized headings).
 - Added 42 JVM tests (total now 445, 0 failures).
 - Build/lint green. NOT VERIFIED ON DEVICE.
+
+### 2026-12-25 — Batch 9: remote CI + partial production integrations
+
+- GitHub Actions workflow now includes freebuff/mozera-repairs and runs compileDebugKotlin, testDebugUnitTest, lintDebug, assembleDebug with APK artifact upload.
+- Clipboard retention expiration is enforced for text history and image tiles.
+- Type-aware deletion guards are connected to text/image deletion.
+- Emoji ABC now restores the language saved when opening emoji.
+- Emoji panel now has a frequently-used category and repeat buttons.
+- Verification: 445 unit tests, 0 failures; compile, lint, and assemble successful.
+- Device verification remains pending.
