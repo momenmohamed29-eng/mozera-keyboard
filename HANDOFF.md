@@ -135,3 +135,45 @@ NEXT IMMEDIATE ACTION
 2. If tests pass, commit the change with clear message
 3. Update HANDOFF.md with results
 4. Continue to Group 2 height investigation
+
+---
+TAKEOVER UPDATE — 2026-12-25 (Buffy)
+-------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- HEAD: b7b278ce874e2c9d7c96dc4ac74b36b439d9ac9e
+- Base before Nemotron integration: c4b6bafa78287f74c51ea74bc720b18f5bc0eb1e
+- Nemotron tip integrated by fast-forward: 6b68697f6769b1aeba6c26656350a1aa88d490fa
+- Preserved untracked paths: dist/, docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/
+
+Corrected Nemotron Undo change:
+- The earlier Nemotron implementation deleted only correctedWord.length chars but
+  restored typedWord + boundary. That leaves the original boundary in place and
+  appends another boundary, duplicating space/punctuation.
+- Current implementation deletes correctedWord + boundary and restores typedWord
+  + boundary. This preserves one trailing boundary without duplication.
+- Files: CorrectionHistory.kt, CorrectionHistoryTest.kt.
+- Commit: b7b278ce874e2c9d7c96dc4ac74b36b439d9ac9e
+
+Height capture guard:
+- captureKeyboardHeight now skips floating mode, one-handed mode, panels, voice,
+  quick settings, sticker, and text-edit states.
+- This prevents clipboard/emoji panels from reusing a non-standard captured
+  height.
+- File: LiquidGlassImeService.kt
+- Same commit: b7b278ce874e2c9d7c96dc4ac74b36b439d9ac9e
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 381 tests, 0 failures, 0 errors
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors
+- Instrumentation tests were not run: androidx.test dependencies are not cached in
+  this environment.
+
+Remaining:
+- Most cumulative MOZERA requirements remain unimplemented or runtime-unverified.
+- Height capture timing and mode transitions still need source review and device
+  measurement before claiming Gboard parity.
+- Clipboard, emoji, translation, advanced suggestion bar, floating/one-handed,
+  and visual consistency work remains.
