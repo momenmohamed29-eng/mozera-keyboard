@@ -185,7 +185,7 @@ TAKEOVER UPDATE — 2026-12-25 (Buffy, batch 8)
 
 Git state:
 - Branch: freebuff/mozera-repairs
-- HEAD: 2d80d5c4413aa8f7a3faaec8a37960cd47820af6
+- HEAD: 2e42d4acb2f271a38e0671c7726f81bacbfdc617
 - Previous HEAD: f083ec2049ffa4e7f68ff498a404c7f4e8a50462
 
 Implemented (batch 8):
