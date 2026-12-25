@@ -290,6 +290,7 @@ class LiquidGlassImeService : InputMethodService() {
         translationDraft = ""
         clipboardSearchQuery = null
         clipboardSearchField = null
+        emojiSearchQuery = ""
         clipboardSearchRebuild = null
         clipboardPendingMove = null
         clipboardEditingSnippet = null
@@ -481,6 +482,7 @@ class LiquidGlassImeService : InputMethodService() {
     private var isSymbolsLayout = false
     internal var isEmojiPanelVisible = false
     internal var selectedEmojiCategory = "الوجوه"
+    internal var emojiSearchQuery: String = ""
     internal var isStickerPanelVisible = false
     internal var isQuickSettingsVisible = false
     internal var isClipboardPanelVisible = false

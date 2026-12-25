@@ -1,18 +1,19 @@
 package com.liquidglass.keyboard
 
-/**
- * Emoji grid panel (v26 split from LiquidGlassImeService — the4,100-line monolith
- * the user flagged: "ملف حجمه كبير جدا بدون سبب").
- */
+/** Emoji grid panel (v26 split from LiquidGlassImeService). */
+
 import android.content.Context
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.GridLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.text.Editable
+import android.text.TextWatcher
 
     internal fun LiquidGlassImeService.createEmojiPanel(targetHeightPx: Int = 0): View {
         val panel = LinearLayout(this).apply {
@@ -23,10 +24,11 @@ import android.widget.TextView
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        heading.addView(makeActionButton("‹") {
+        heading.addView(makeActionButton("ABC") {
             isEmojiPanelVisible = false
+            // Restore the previous language (repair group 8).
             setInputView(onCreateInputView())
-        }, LinearLayout.LayoutParams(dp(44), dp(40)))
+        }.apply { textSize = 12f }, LinearLayout.LayoutParams(dp(44), dp(40)))
         heading.addView(TextView(this).apply {
             text = "الإيموجي"
             textSize = 16f
@@ -34,6 +36,24 @@ import android.widget.TextView
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8), 0, 0, 0)
         }, LinearLayout.LayoutParams(0, dp(40), 1f))
+
+        // Search field (repair group 8): filter emojis by Arabic/English keywords.
+        val search = EditText(this).apply {
+            hint = "ابحث عن إيموجي…"
+            setSingleLine(true)
+            setText(emojiSearchQuery)
+            setSelection(emojiSearchQuery.length)
+            setTextColor(getColor(R.color.mozera_text_primary))
+            setHintTextColor(getColor(R.color.mozera_text_secondary))
+            textSize = 13f
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            background = glassKeyDrawable(false, false)
+            layoutDirection = if (currentLanguage.isArabic) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+        }
+        panel.addView(search, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)).apply {
+            leftMargin = dp(6); rightMargin = dp(6); topMargin = dp(2); bottomMargin = dp(2)
+        })
+
         heading.addView(makeActionButton("★") {
             selectedEmojiCategory = "المفضلة"
             setInputView(onCreateInputView())
@@ -41,7 +61,16 @@ import android.widget.TextView
         panel.addView(heading)
 
         val prefs = getSharedPreferences("mozera_emoji", Context.MODE_PRIVATE)
-        val recents = prefs.getString("recent", "").orEmpty().split("|").filter { it.isNotBlank() }
+        val recentsRaw = prefs.getString("recent", "").orEmpty().split("|").filter { it.isNotBlank() }
+        // Frequency-tracked recents: store "emoji:count" pairs.
+        val freqMap = LinkedHashMap<String, Int>()
+        recentsRaw.forEach { token ->
+            val parts = token.split(":")
+            val emoji = parts.getOrElse(0) { "" }
+            val count = parts.getOrElse(1) { "1" }.toIntOrNull() ?: 1
+            if (emoji.isNotBlank()) freqMap[emoji] = (freqMap[emoji] ?: 0) + count
+        }
+        val recents = freqMap.entries.sortedByDescending { it.value }.map { it.key }
         val favorites = prefs.getStringSet("favorites", emptySet()).orEmpty().toList().sorted()
         val categories = LinkedHashMap<String, List<String>>().apply {
             put("الأخيرة", recents)
@@ -75,8 +104,7 @@ import android.widget.TextView
                 contentDescription = category
             }
             categoryRow.addView(tab, LinearLayout.LayoutParams(dp(46), dp(40)).apply {
-                leftMargin = dp(2)
-                rightMargin = dp(2)
+                leftMargin = dp(2); rightMargin = dp(2)
             })
         }
         categoryScroll.addView(categoryRow)
@@ -85,20 +113,11 @@ import android.widget.TextView
         val gridScroll = ScrollView(this).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_NEVER
-            // Fill the remaining height after the heading, category row and
-            // footer. When a captured keyboard height is available the panel
-            // root's height is fixed by the caller, so weight=1f distributes
-            // the leftover space. Otherwise fall back to the original dp(224)
-            // so the panel still renders before the first measurement.
             layoutParams = if (targetHeightPx > 0) {
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             } else {
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(224))
             }
-            // Safety floor: never let the grid area collapse to zero or
-            // negative when the captured keyboard height is small (e.g. a
-            // large key-height preference). weight=1f normally derives this,
-            // but the floor guards the edge case.
             minimumHeight = dp(1)
         }
         val grid = GridLayout(this).apply {
@@ -107,7 +126,32 @@ import android.widget.TextView
             useDefaultMargins = false
             setPadding(dp(2), dp(3), dp(2), dp(3))
         }
-        categories[selectedEmojiCategory].orEmpty().forEach { emoji ->
+
+        // Search filter: when query is non-blank, search across all categories using
+        // EmojiSearchPolicy (multilingual keyword matching).
+        val keywordMap = EmojiSearchPolicy.defaultKeywords()
+        fun matchesQuery(emoji: String, query: String): Boolean {
+            if (EmojiSearchPolicy.isBlankQuery(query)) return true
+            val results = EmojiSearchPolicy.search(query, keywordMap)
+            return emoji in results
+        }
+
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                emojiSearchQuery = s?.toString().orEmpty()
+                handler.post { setInputView(onCreateInputView()) }
+            }
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
+
+        val currentQuery = emojiSearchQuery
+        val sourceList = if (currentQuery.isNotBlank()) {
+            categories.values.flatten().distinct()
+        } else {
+            categories[selectedEmojiCategory].orEmpty()
+        }
+        sourceList.filter { matchesQuery(it, currentQuery) }.forEach { emoji ->
             val item = TextView(this).apply {
                 text = emoji
                 textSize = 27f
@@ -117,14 +161,25 @@ import android.widget.TextView
                 isFocusable = true
                 setOnClickListener {
                     currentInputConnection?.commitText(emoji, 1)
-                    val updated = (listOf(emoji) + recents.filterNot { it == emoji }).take(40)
-                    prefs.edit().putString("recent", updated.joinToString("|")).apply()
+                    // Track frequency for recents.
+                    val updated = LinkedHashMap(freqMap)
+                    updated[emoji] = (updated[emoji] ?: 0) + 1
+                    val encoded = updated.entries.joinToString("|") { "${it.key}:${it.value}" }
+                    prefs.edit().putString("recent", encoded).apply()
                 }
                 setOnLongClickListener {
-                    val updated = prefs.getStringSet("favorites", emptySet()).orEmpty().toMutableSet()
-                    if (!updated.add(emoji)) updated.remove(emoji)
-                    prefs.edit().putStringSet("favorites", updated).apply()
-                    selectedEmojiCategory = "المفضلة"
+                    // Delete: remove from recents/favorites.
+                    val recentsSet = prefs.getString("recent", "").orEmpty()
+                        .split("|").mapNotNull { token ->
+                            val parts = token.split(":")
+                            if (parts.getOrElse(0) { "" } == emoji) null else token
+                        }
+                    prefs.edit().putString("recent", recentsSet.joinToString("|")).apply()
+                    val favs = prefs.getStringSet("favorites", emptySet()).orEmpty().toMutableSet()
+                    favs.remove(emoji)
+                    prefs.edit().putStringSet("favorites", favs).apply()
+                    showToolbarMessage("تم حذف $emoji")
+                    selectedEmojiCategory = selectedEmojiCategory // keep category
                     setInputView(onCreateInputView())
                     true
                 }
@@ -143,7 +198,7 @@ import android.widget.TextView
         gridScroll.addView(grid)
         panel.addView(gridScroll)
         panel.addView(TextView(this).apply {
-            text = "اضغط لإدراج الإيموجي • اضغط مطولًا لإضافته أو إزالته من المفضلة"
+            text = "اضغط لإدراج • اضغط مطولًا للحذف • ابحث أعلاه"
             textSize = 10f
             setTextColor(getColor(R.color.mozera_text_primary))
             gravity = Gravity.CENTER
