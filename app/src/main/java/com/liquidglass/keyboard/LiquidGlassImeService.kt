@@ -93,6 +93,9 @@ class LiquidGlassImeService : InputMethodService() {
     @Volatile internal var clipboardPrimaryClipCache: String? = null
     @Volatile internal var clipboardPrimaryClipRequestId = 0
     @Volatile internal var clipboardPrimaryClipLoading = false
+    /** Coalesces background clipboard retention cleanups (no repeated scans). */
+    @Volatile internal var clipboardTextCleanupScheduled = false
+    internal val clipboardImageCleanupScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     /** Cached SHA-256 clipboard chip keys (hashing a huge prompt is not a key-path cost). */
     internal val clipboardTextKeyCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     /**
@@ -163,6 +166,7 @@ class LiquidGlassImeService : InputMethodService() {
         // Screenshots folder and import each new capture into the panel.
         isImeSessionActive = true
         maybeObserveScreenshots()
+        scheduleClipboardImageCleanup()
         if (!clipboardListenerRegistered) {
             clipboardManager.addPrimaryClipChangedListener(clipboardChangeListener)
             clipboardListenerRegistered = true
@@ -297,6 +301,8 @@ class LiquidGlassImeService : InputMethodService() {
         clipboardSearchQuery = null
         clipboardSearchField = null
         emojiSearchQuery = ""
+        emojiPreviousLanguageId = null
+        lastInsertedEmoji = EmojiRepeatStatePolicy.onPanelClosed()
         clipboardSearchRebuild = null
         clipboardPendingMove = null
         clipboardEditingSnippet = null
@@ -641,6 +647,16 @@ class LiquidGlassImeService : InputMethodService() {
         letterKeyButtons.clear()
         shiftKeyButton = null
         lastRenderedSuggestions = emptyList()
+        suggestionStripWidthPx = 0
+        lastRenderedStripWidthPx = -1
+        // Emoji repeat state lives only inside an open emoji panel session.
+        // Ordinary rebuilds while the panel is visible keep the current emoji.
+        if (!isEmojiPanelVisible) {
+            emojiPreviousLanguageId = null
+            lastInsertedEmoji = EmojiRepeatStatePolicy.onPanelClosed()
+        } else {
+            lastInsertedEmoji = EmojiRepeatStatePolicy.onPanelRebuilt(lastInsertedEmoji)
+        }
         // Leaving the clipboard resets its inline flows.
         if (!isClipboardPanelVisible) {
             clipboardSearchQuery = null
@@ -787,6 +803,15 @@ class LiquidGlassImeService : InputMethodService() {
         suggestionScroll.addView(suggestions)
         suggestionStrip = suggestions
         suggestionContainer = suggestionScroll
+        // Measured strip width arrives after the first layout pass. Re-render
+        // once with the real width (no per-keystroke estimate or layout loop).
+        suggestionScroll.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+            val width = (right - left).coerceAtLeast(0)
+            if (width > 0 && width != suggestionStripWidthPx) {
+                suggestionStripWidthPx = width
+                renderSuggestions(lastRenderedSuggestions)
+            }
+        }
         // BACK inside the toolbar — his explicit position ("تحط لي الاقتراحات
         // في النص ما بين شريط التول بار"). A separate row changed the keyboard
         // height on every panel toggle → the up/down jumping + translation
@@ -1235,9 +1260,7 @@ class LiquidGlassImeService : InputMethodService() {
                 commitKeyboardText(KeyboardLayoutPolicy.commaKeyOutput(currentLanguage.isArabic))
             },
             onLongPress = {
-                emojiPreviousLanguageId = KeyboardPrefs.getLanguageId(this@LiquidGlassImeService)
-                isEmojiPanelVisible = true
-                setInputView(onCreateInputView())
+                openEmojiPanel()
             }
         ).apply { contentDescription = "فاصلة — مطولاً لإيموجي"; textSize = 18f }
         // Gboard #9: the emoji mark is drawn ON the comma key itself — small
@@ -1867,19 +1890,22 @@ class LiquidGlassImeService : InputMethodService() {
         return ClipboardPasteVerificationPolicy.evaluate(suffix, observed)
     }
 
+    private var suggestionStripWidthPx = 0
+    private var lastRenderedStripWidthPx = -1
+
     private fun renderSuggestions(suggestions: List<KeyboardSuggestion>) {
         val strip = suggestionStrip ?: return
-        if (suggestions == lastRenderedSuggestions) return
+        val measuredWidth = (suggestionContainer?.width ?: 0).coerceAtLeast(0)
+        if (measuredWidth > 0) suggestionStripWidthPx = measuredWidth
+        if (suggestions == lastRenderedSuggestions && suggestionStripWidthPx == lastRenderedStripWidthPx) return
         lastRenderedSuggestions = suggestions
+        lastRenderedStripWidthPx = suggestionStripWidthPx
         suggestionContainer?.visibility = if (suggestions.isEmpty()) View.GONE else View.VISIBLE
         clipboardDismissView?.visibility =
             if (suggestions.any { it.isClipboard() }) View.VISIBLE else View.GONE
-        val availableWidth = (suggestionContainer?.width ?: toolbarView?.width ?: 0).coerceAtLeast(0)
-        val maxVisibleChips = if (availableWidth > 0) {
-            SuggestionBarLayoutPolicy.visibleCount(availableWidth, dp(96))
-        } else {
-            suggestionViews.size
-        }
+        // Measured strip width bounds each chip so one long suggestion cannot
+        // stretch the row; every suggestion stays reachable via horizontal swipe.
+        val chipMaxWidth = SuggestionBarLayoutPolicy.chipMaxWidthPx(suggestionStripWidthPx, dp(16))
         // Gboard styling: the main candidate (first word suggestion, or the
         // first next-word after a space) is bold and a step larger; the
         // clipboard chip and weaker alternates stay regular weight.
@@ -1913,9 +1939,11 @@ class LiquidGlassImeService : InputMethodService() {
             } else {
                 chip.setCompoundDrawables(null, null, null, null)
             }
+            chip.maxWidth = if (chipMaxWidth > 0) chipMaxWidth else Int.MAX_VALUE
             // Never render an image chip without its actual preview (no text
             // placeholder such as "صورة من الحافظة" where a thumbnail belongs).
-            val canShow = suggestion != null && (imageName == null || thumb != null) && index < maxVisibleChips
+            // Width never hides a chip: extra chips stay reachable by swipe.
+            val canShow = suggestion != null && (imageName == null || thumb != null)
             chip.visibility = if (canShow) View.VISIBLE else View.GONE
             if (index == mainIndex) {
                 chip.typeface = android.graphics.Typeface.DEFAULT_BOLD
@@ -3112,6 +3140,7 @@ class LiquidGlassImeService : InputMethodService() {
     private fun applyLanguageSwitch(nextId: String) {
         val wasArabic = currentLanguage.isArabic
         KeyboardPrefs.setLanguageId(this, nextId)
+        lastInsertedEmoji = EmojiRepeatStatePolicy.onLanguageSwitched()
         isShiftActive = false
         isCapsLock = false
         isSymbolsLayout = false

@@ -314,6 +314,11 @@ internal class PreviewDecodeOrchestrator<T>(
         }
     }
 
+    /** File names that currently have an in-flight decode operation. */
+    fun activeFileNames(): Set<String> = synchronized(lock) {
+        inFlight.values.mapTo(LinkedHashSet()) { it.fileName }
+    }
+
     /** Test/observation helper: current bounded cache size. */
     fun cachedEntryCount(): Int = synchronized(lock) { cache.size }
 

@@ -30,6 +30,8 @@ object KeyboardPrefs {
     private const val KEY_TRANSLATION_TARGET = "translation_target"
     private const val KEY_TRANSLATION_SOURCE = "translation_source"
     private const val KEY_CLIPBOARD_SCREENSHOTS = "clipboard_screenshots"
+    private const val KEY_CLIPBOARD_TEXT_RETENTION_HOURS = "clipboard_text_retention_hours"
+    private const val KEY_CLIPBOARD_IMAGE_RETENTION_HOURS = "clipboard_image_retention_hours"
     private const val KEY_VOICE_ENABLED = "voice_enabled"
     private const val KEY_PREFERRED_REFRESH_RATE = "preferred_refresh_rate"
     private const val KEY_LONG_PRESS_DURATION_MS = "long_press_duration_ms"
@@ -269,6 +271,47 @@ object KeyboardPrefs {
 
     fun setScreenshotImportEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_CLIPBOARD_SCREENSHOTS, enabled).apply()
+    }
+
+    /**
+     * Clipboard retention hours. Missing, wrong-typed (corrupt) or out-of-range
+     * stored values fall back to the type default. Zero means "do not expire
+     * automatically". Changing a value applies to existing stored entries on
+     * the next read and cleanup.
+     */
+    private fun readRetentionHours(context: Context, key: String, defaultHours: Int): Int {
+        val stored = runCatching { prefs(context).getInt(key, defaultHours) }.getOrNull()
+        return ClipboardRetentionPolicy.sanitizeSettingHours(stored, defaultHours)
+    }
+
+    fun getClipboardTextRetentionHours(context: Context): Int =
+        readRetentionHours(
+            context,
+            KEY_CLIPBOARD_TEXT_RETENTION_HOURS,
+            ClipboardRetentionPolicy.DEFAULT_TEXT_HOURS
+        )
+
+    fun setClipboardTextRetentionHours(context: Context, hours: Int) {
+        val safe = ClipboardRetentionPolicy.sanitizeSettingHours(
+            hours,
+            ClipboardRetentionPolicy.DEFAULT_TEXT_HOURS
+        )
+        prefs(context).edit().putInt(KEY_CLIPBOARD_TEXT_RETENTION_HOURS, safe).apply()
+    }
+
+    fun getClipboardImageRetentionHours(context: Context): Int =
+        readRetentionHours(
+            context,
+            KEY_CLIPBOARD_IMAGE_RETENTION_HOURS,
+            ClipboardRetentionPolicy.DEFAULT_IMAGE_HOURS
+        )
+
+    fun setClipboardImageRetentionHours(context: Context, hours: Int) {
+        val safe = ClipboardRetentionPolicy.sanitizeSettingHours(
+            hours,
+            ClipboardRetentionPolicy.DEFAULT_IMAGE_HOURS
+        )
+        prefs(context).edit().putInt(KEY_CLIPBOARD_IMAGE_RETENTION_HOURS, safe).apply()
     }
 
     fun isAutomaticLanguageDetectionEnabled(context: Context): Boolean =

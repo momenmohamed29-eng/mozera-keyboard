@@ -15,6 +15,36 @@ import android.widget.TextView
 import android.text.Editable
 import android.text.TextWatcher
 
+    /** Opens the emoji panel with a fresh session and saves the language to restore. */
+    internal fun LiquidGlassImeService.openEmojiPanel() {
+        emojiPreviousLanguageId = KeyboardPrefs.getLanguageId(this)
+        lastInsertedEmoji = EmojiRepeatStatePolicy.onPanelOpened()
+        isEmojiPanelVisible = true
+        isStickerPanelVisible = false
+        isTextEditSheetVisible = false
+        setInputView(onCreateInputView())
+    }
+
+    /** Closes the emoji panel, clears the repeat session and optionally restores the language. */
+    internal fun LiquidGlassImeService.closeEmojiPanel(restoreLanguage: Boolean) {
+        if (restoreLanguage) {
+            val previous = emojiPreviousLanguageId
+            if (!previous.isNullOrBlank()) {
+                KeyboardPrefs.setLanguageId(this, previous)
+            }
+        }
+        emojiPreviousLanguageId = null
+        lastInsertedEmoji = EmojiRepeatStatePolicy.onPanelClosed()
+        isEmojiPanelVisible = false
+        setInputView(onCreateInputView())
+    }
+
+    /** Clears emoji-repeat and language-restore state when leaving the panel. */
+    internal fun LiquidGlassImeService.clearEmojiSessionState() {
+        emojiPreviousLanguageId = null
+        lastInsertedEmoji = EmojiRepeatStatePolicy.onPanelClosed()
+    }
+
     internal fun LiquidGlassImeService.createEmojiPanel(targetHeightPx: Int = 0): View {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -25,13 +55,7 @@ import android.text.TextWatcher
             gravity = Gravity.CENTER_VERTICAL
         }
         heading.addView(makeActionButton("ABC") {
-            val previous = emojiPreviousLanguageId
-            if (!previous.isNullOrBlank()) {
-                KeyboardPrefs.setLanguageId(this@createEmojiPanel, previous)
-            }
-            emojiPreviousLanguageId = null
-            isEmojiPanelVisible = false
-            setInputView(onCreateInputView())
+            closeEmojiPanel(restoreLanguage = true)
         }.apply { textSize = 12f }, LinearLayout.LayoutParams(dp(44), dp(40)))
         heading.addView(TextView(this).apply {
             text = "الإيموجي"
@@ -147,11 +171,34 @@ import android.text.TextWatcher
             override fun afterTextChanged(s: Editable?) = Unit
         })
 
+        val repeatButtons = mutableListOf<TextView>()
+        fun updateRepeatButtons() {
+            val enabled = EmojiRepeatStatePolicy.canRepeat(
+                lastInsertedEmoji,
+                isEmojiPanelVisible,
+                isImeSessionActive
+            )
+            repeatButtons.forEach { button ->
+                button.isEnabled = enabled
+                button.alpha = if (enabled) 1f else 0.4f
+                button.contentDescription = if (enabled) button.text
+                else "اختر إيموجي أولاً"
+            }
+        }
+
         val currentQuery = emojiSearchQuery
         val sourceList = if (currentQuery.isNotBlank()) {
             categories.values.flatten().distinct()
         } else {
             categories[selectedEmojiCategory].orEmpty()
+        }
+        fun recordEmojiUse(emoji: String) {
+            // Read the latest persisted counts so rapid taps never overwrite each other.
+            val latest = EmojiFrequencyPolicy.decode(prefs.getString("recent", "").orEmpty())
+            prefs.edit().putString(
+                "recent",
+                EmojiFrequencyPolicy.encode(EmojiFrequencyPolicy.increment(latest, emoji))
+            ).apply()
         }
         sourceList.filter { matchesQuery(it, currentQuery) }.forEach { emoji ->
             val item = TextView(this).apply {
@@ -163,11 +210,10 @@ import android.text.TextWatcher
                 isFocusable = true
                 setOnClickListener {
                     currentInputConnection?.commitText(emoji, 1)
-                    lastInsertedEmoji = emoji
+                    lastInsertedEmoji = EmojiRepeatStatePolicy.onEmojiSelected(emoji)
                     // Track frequency for recents once per selection.
-                    val updated = EmojiFrequencyPolicy.increment(freqMap, emoji)
-                    val encoded = EmojiFrequencyPolicy.encode(updated)
-                    prefs.edit().putString("recent", encoded).apply()
+                    recordEmojiUse(emoji)
+                    updateRepeatButtons()
                 }
                 setOnLongClickListener {
                     // Delete: remove from recents/favorites.
@@ -202,17 +248,26 @@ import android.text.TextWatcher
             setPadding(dp(4), dp(4), dp(4), dp(2))
         }
         EmojiRepeatPolicy.REPEAT_COUNTS.forEach { count ->
-            repeatRow.addView(makeActionButton(EmojiRepeatPolicy.label(count)) {
+            val button = makeActionButton(EmojiRepeatPolicy.label(count)) {
                 val emoji = lastInsertedEmoji ?: return@makeActionButton
-                currentInputConnection?.commitText(EmojiRepeatPolicy.repeat(emoji, count), 1)
-                // Count one insertion event, not [count] events.
-                val updated = EmojiFrequencyPolicy.increment(freqMap, emoji)
-                prefs.edit().putString("recent", EmojiFrequencyPolicy.encode(updated)).apply()
-            }.apply { textSize = 12f }, LinearLayout.LayoutParams(dp(44), dp(32)).apply {
+                val payload = EmojiRepeatStatePolicy.repeatPayload(
+                    emoji,
+                    isEmojiPanelVisible,
+                    isImeSessionActive,
+                    count
+                ) ?: return@makeActionButton
+                val connection = currentInputConnection ?: return@makeActionButton
+                connection.commitText(payload, 1)
+                // One repeat tap is one insertion event, not [count] selections.
+                recordEmojiUse(emoji)
+            }.apply { textSize = 12f }
+            repeatButtons.add(button)
+            repeatRow.addView(button, LinearLayout.LayoutParams(dp(44), dp(32)).apply {
                 leftMargin = dp(3); rightMargin = dp(3)
             })
         }
         panel.addView(repeatRow)
+        updateRepeatButtons()
 
         panel.addView(TextView(this).apply {
             text = "اضغط لإدراج • اضغط مطولًا للحذف • ابحث أعلاه"

@@ -24,6 +24,8 @@ internal object ClipboardImagePersistence {
 
     enum class StoreOutcome { COMMITTED, DUPLICATE, FAILED }
 
+    data class CleanupOutcome(val removedImages: Set<String>, val changed: Boolean)
+
     /** Commits the reconciled image state (images, bindings, derived hashes). */
     fun persistReconciled(
         prefs: SharedPreferences,
@@ -59,6 +61,7 @@ internal object ClipboardImagePersistence {
      * when the commit fails; the file is then kept.
      */
     fun deleteImage(prefs: SharedPreferences, directory: File, name: String): Boolean {
+        if (!ClipboardTypePolicy.isSafeImageName(name)) return false
         synchronized(clipboardImageStorageLock) {
             val storedImages = prefs.getStringSet(KEY_IMAGES, emptySet()) ?: emptySet()
             val reconciled = reconcileClipboardImages(directory, storedImages, excludeNames = setOf(name))
@@ -127,6 +130,90 @@ internal object ClipboardImagePersistence {
             evicted.forEach { File(directory, it).delete() }
             cleanupClipboardOrphans(directory, reconciled.orphanFiles)
             return StoreOutcome.COMMITTED
+        }
+    }
+
+    /**
+     * Removes expired (and missing) clipboard image entries from preferences
+     * and deletes their files. Pinned state never preserves an expired image:
+     * expiration overrides the pin and the pinned reference is removed too.
+     *
+     * Files in [protectedNames] (for example an image currently being inserted)
+     * are not removed during this pass; a later cleanup retries them. When
+     * nothing is expired or missing no hashing and no preference write occurs.
+     * Legacy (zero) or corrupt future file timestamps are pinned to [nowMs]
+     * once so legacy images get a real retention window instead of staying
+     * forever. Must run on a background executor.
+     */
+    fun cleanupExpired(
+        prefs: SharedPreferences,
+        directory: File,
+        nowMs: Long,
+        durationHours: Int,
+        protectedNames: Set<String> = emptySet()
+    ): CleanupOutcome {
+        synchronized(clipboardImageStorageLock) {
+            val stored = prefs.getStringSet(KEY_IMAGES, emptySet()) ?: emptySet()
+            val pinned = prefs.getStringSet(KEY_PINNED, emptySet()) ?: emptySet()
+            if (stored.isEmpty() && pinned.isEmpty()) return CleanupOutcome(emptySet(), false)
+            val expired = LinkedHashSet<String>()
+            val missing = LinkedHashSet<String>()
+            var stampedLegacy = false
+            for (name in stored) {
+                if (!ClipboardTypePolicy.isSafeImageName(name)) {
+                    expired.add(name)
+                    continue
+                }
+                val file = File(directory, name)
+                if (!file.isFile) {
+                    missing.add(name)
+                    continue
+                }
+                val rawModified = file.lastModified()
+                val normalized = ClipboardRetentionPolicy.normalizeTimestamp(rawModified, nowMs)
+                if (normalized != rawModified &&
+                    !ClipboardRetentionPolicy.isExpired(normalized, nowMs, durationHours)
+                ) {
+                    runCatching { file.setLastModified(normalized) }.getOrDefault(false)
+                    stampedLegacy = true
+                }
+                if (ClipboardRetentionPolicy.isExpired(normalized, nowMs, durationHours) &&
+                    name !in protectedNames
+                ) {
+                    expired.add(name)
+                }
+            }
+            val removals = (expired + missing)
+                .filterNot { it in protectedNames }
+                .toSet()
+            val stalePinned = (pinned - stored) + pinned.intersect(removals)
+            if (removals.isEmpty() && stalePinned.isEmpty()) {
+                return CleanupOutcome(emptySet(), stampedLegacy)
+            }
+            if (removals.isEmpty()) {
+                val committed = prefs.edit()
+                    .putStringSet(KEY_PINNED, pinned - stalePinned)
+                    .commit()
+                return if (committed) CleanupOutcome(emptySet(), true)
+                else CleanupOutcome(emptySet(), false)
+            }
+            val reconciled = reconcileClipboardImages(directory, stored)
+            val remaining = ClipboardImageHashPolicy.remove(reconciled.asState(), removals)
+            val committed = prefs.edit()
+                .putStringSet(KEY_IMAGES, remaining.images)
+                .putStringSet(KEY_BINDINGS, ClipboardImageHashPolicy.encodeBindings(remaining.bindings))
+                .putStringSet(KEY_HASHES, remaining.hashes)
+                .putStringSet(KEY_PINNED, pinned.filter { it in remaining.images }.toSet())
+                .remove(KEY_LAST_URI)
+                .commit()
+            if (!committed) return CleanupOutcome(emptySet(), false)
+            for (name in removals) {
+                if (!ClipboardTypePolicy.isSafeImageName(name)) continue
+                val file = File(directory, name)
+                if (file.isFile) runCatching { file.delete() }
+            }
+            cleanupClipboardOrphans(directory, reconciled.orphanFiles)
+            return CleanupOutcome(removals, true)
         }
     }
 }

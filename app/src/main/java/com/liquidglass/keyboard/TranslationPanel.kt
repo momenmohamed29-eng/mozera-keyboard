@@ -444,6 +444,8 @@ import java.util.Locale
                 isQuickSettingsVisible = false
                 isClipboardPanelVisible = false
                 isTextEditSheetVisible = false
+                isEmojiPanelVisible = false
+                clearEmojiSessionState()
                 isTranslationPanelVisible = true
                 setInputView(onCreateInputView())
             }
@@ -451,18 +453,18 @@ import java.util.Locale
                 isStickerPanelVisible = true
                 isEmojiPanelVisible = false
                 isTextEditSheetVisible = false
+                clearEmojiSessionState()
                 setInputView(onCreateInputView())
             }
             "emoji" -> {
-                isEmojiPanelVisible = true
-                isStickerPanelVisible = false
-                isTextEditSheetVisible = false
-                setInputView(onCreateInputView())
+                openEmojiPanel()
             }
             "clipboard" -> {
                 isQuickSettingsVisible = false
                 isClipboardPanelVisible = true
                 isTextEditSheetVisible = false
+                isEmojiPanelVisible = false
+                clearEmojiSessionState()
                 setInputView(onCreateInputView())
             }
             "text_edit" -> {
@@ -473,6 +475,7 @@ import java.util.Locale
                 isTranslationLangSheetVisible = false
                 isEmojiPanelVisible = false
                 isStickerPanelVisible = false
+                clearEmojiSessionState()
                 setInputView(onCreateInputView())
             }
             "voice" -> launchVoiceInput()

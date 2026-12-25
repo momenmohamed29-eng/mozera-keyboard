@@ -600,6 +600,26 @@ class PreviewDecodeOrchestratorTest {
         assertTrue("invalidated cached bitmap must not be recycled while still referenced", h.recycled.isEmpty())
     }
 
+    @Test
+    fun activeFileNamesReportsOnlyInFlightOperations() {
+        val h = Harness()
+        assertTrue(h.orchestrator.activeFileNames().isEmpty())
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        h.decode = { _, _ ->
+            entered.countDown()
+            awaitLatch(release)
+            "bitmap"
+        }
+        h.orchestrator.request(FILE, 96) { }
+        val thread = h.startNextTask()
+        awaitLatch(entered)
+        assertEquals(setOf(FILE), h.orchestrator.activeFileNames())
+        release.countDown()
+        joinThread(thread)
+        assertTrue(h.orchestrator.activeFileNames().isEmpty())
+    }
+
     companion object {
         private const val FILE = "mozera_sample.png"
         private const val OTHER = "mozera_other.png"

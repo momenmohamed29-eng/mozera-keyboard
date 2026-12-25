@@ -340,6 +340,47 @@ class MainActivity : AppCompatActivity() {
             if (enabled && getSharedPreferences("mozera_smart_clipboard", MODE_PRIVATE)
                     .getStringSet("images", emptySet()).isNullOrEmpty()) launchClipboardImagePicker()
         })
+        fun retentionLabel(hours: Int): String = when (hours) {
+            0 -> "بدون انتهاء تلقائي"
+            6 -> "6 ساعات"
+            24 -> "24 ساعة"
+            72 -> "3 أيام (72 ساعة)"
+            168 -> "7 أيام (168 ساعة)"
+            720 -> "30 يوم (720 ساعة)"
+            else -> "$hours ساعة"
+        }
+        val retentionHoursOptions = intArrayOf(0, 6, 24, 72, 168, 720)
+        val retentionLabels = arrayOf(
+            "بدون انتهاء تلقائي", "6 ساعات", "24 ساعة",
+            "3 أيام (72 ساعة)", "7 أيام (168 ساعة)", "30 يوم (720 ساعة)"
+        )
+        fun showRetentionDialog(isText: Boolean) {
+            val current = if (isText) KeyboardPrefs.getClipboardTextRetentionHours(this)
+            else KeyboardPrefs.getClipboardImageRetentionHours(this)
+            val selected = retentionHoursOptions.indexOf(current).coerceAtLeast(0)
+            AlertDialog.Builder(this)
+                .setTitle(if (isText) "مدة الاحتفاظ بالنصوص المنسوخة" else "مدة الاحتفاظ بالصور المنسوخة")
+                .setSingleChoiceItems(retentionLabels, selected) { dialog, which ->
+                    if (isText) KeyboardPrefs.setClipboardTextRetentionHours(this, retentionHoursOptions[which])
+                    else KeyboardPrefs.setClipboardImageRetentionHours(this, retentionHoursOptions[which])
+                    notifyKeyboardSettingsChanged()
+                    dialog.dismiss()
+                }
+                .setNegativeButton("إغلاق", null)
+                .show()
+        }
+        tools.addView(actionButton(
+            "مدة الاحتفاظ بالنصوص المنسوخة: ${retentionLabel(KeyboardPrefs.getClipboardTextRetentionHours(this))}",
+            "⏳"
+        ) { showRetentionDialog(true) })
+        tools.addView(actionButton(
+            "مدة الاحتفاظ بالصور المنسوخة: ${retentionLabel(KeyboardPrefs.getClipboardImageRetentionHours(this))}",
+            "🖼"
+        ) { showRetentionDialog(false) })
+        tools.addView(infoRow(
+            "تنظيف الحافظة القديمة",
+            "المدة تُطبَّق على العناصر الموجودة أيضًا عند القراءة والتنظيف، وليس على العناصر الجديدة فقط. «بدون انتهاء تلقائي» تعني عدم الحذف التلقائي."
+        ))
         tools.addView(vectorActionButton("إضافة صورة إلى الحافظة", R.drawable.ic_tool_clipboard) {
             if (!KeyboardPrefs.isSmartClipboardEnabled(this)) {
                 android.widget.Toast.makeText(this, "فعّل الحافظة الذكية أولاً.", android.widget.Toast.LENGTH_SHORT).show()

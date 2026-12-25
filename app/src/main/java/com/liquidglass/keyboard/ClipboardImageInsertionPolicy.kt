@@ -23,6 +23,12 @@ package com.liquidglass.keyboard
 object ClipboardImageInsertionPolicy {
     /** Short per-image guard against accidental double taps after a successful insert. */
     const val DUPLICATE_TAP_WINDOW_MS: Long = 800L
+    /**
+     * After commitContent accepts an image, the target app may still read the
+     * FileProvider URI. Retention cleanup does not delete an image within this
+     * grace window so a just-inserted file cannot disappear under the app.
+     */
+    const val CLEANUP_PROTECTION_MS: Long = 5L * 60L * 1000L
 
     fun isDuplicateTap(
         lastAcceptedAtMs: Long,
