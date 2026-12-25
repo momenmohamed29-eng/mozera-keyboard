@@ -319,6 +319,20 @@ class LiquidGlassImeService : InputMethodService() {
             if (HeightDebug.enabled()) HeightDebug.log("capture.skipped (already captured)", this)
             return
         }
+        // Never capture a panel/floating/one-handed geometry as the stable
+        // full keyboard height. Panels replace content inside the captured
+        // area, and floating/one-handed modes intentionally use a different
+        // window size.
+        if (KeyboardPrefs.isFloatingMode(this) ||
+            KeyboardPrefs.getOneHandMode(this) != OneHandModePolicy.OFF ||
+            isClipboardPanelVisible || isEmojiPanelVisible ||
+            isTranslationPanelVisible || isVoicePanelVisible ||
+            isQuickSettingsVisible || isStickerPanelVisible ||
+            isTextEditSheetVisible
+        ) {
+            if (HeightDebug.enabled()) HeightDebug.log("capture.skipped (state guard)", this)
+            return
+        }
         val imeWindow = getWindow()?.window ?: return
         val measured = imeWindow.decorView.height
         if (HeightDebug.enabled()) {

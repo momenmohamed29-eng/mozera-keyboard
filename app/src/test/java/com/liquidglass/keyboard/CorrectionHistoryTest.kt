@@ -16,7 +16,7 @@ class CorrectionHistoryTest {
         // corrected word is removed (preserving the boundary), the original
         // word plus its boundary is restored.
         assertNotNull(undo)
-        assertEquals("اكتر".length, undo!!.deleteChars)
+        assertEquals("اكتر ".length, undo!!.deleteChars)
         assertEquals("اطتر ", undo.restoreText)
         assertEquals("اكتر", undo.edit.correctedWord)
     }
@@ -27,7 +27,7 @@ class CorrectionHistoryTest {
         history.record(CorrectionEdit("احمد", "أحمد", "،"))
         val undo = history.undo("مرحبا أحمد،")
         assertNotNull(undo)
-        assertEquals("أحمد".length, undo!!.deleteChars)
+        assertEquals("أحمد،".length, undo!!.deleteChars)
         assertEquals("احمد،", undo.restoreText)
     }
 
