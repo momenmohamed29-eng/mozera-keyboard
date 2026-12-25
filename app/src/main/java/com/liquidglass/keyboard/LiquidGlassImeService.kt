@@ -102,6 +102,9 @@ class LiquidGlassImeService : InputMethodService() {
      * resizing the IME window. Zero until the first successful measurement.
      */
     @Volatile internal var capturedKeyboardHeightPx = 0
+    // DEBUG-only: global layout observation state (no production effect).
+    @Volatile private var heightDebugGlobalLayoutRegistered = false
+    @Volatile private var heightDebugLastLoggedHeight = -1
 
     private val layoutChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -201,9 +204,31 @@ class LiquidGlassImeService : InputMethodService() {
     override fun onWindowShown() {
         super.onWindowShown()
         isImeSessionActive = true
+        if (HeightDebug.enabled()) HeightDebug.log("onWindowShown.begin", this)
         // Capture the keyboard height once after the window is shown (the
         // decor view is measured by then). Reused by clipboard/emoji panels.
+        if (HeightDebug.enabled()) HeightDebug.log("onWindowShown.scheduleCapture (site=onWindowShown)", this)
         handler.post { captureKeyboardHeight() }
+        if (HeightDebug.enabled()) HeightDebug.log("onWindowShown.end", this, HeightDebug.windowSnapshot(this, window?.window, inputRootRef?.get()))
+        // DEBUG-only: observe first layout completion (observation only).
+        if (HeightDebug.enabled() && !heightDebugGlobalLayoutRegistered) {
+            heightDebugGlobalLayoutRegistered = true
+            val dv = window?.window?.decorView
+            dv?.viewTreeObserver?.addOnGlobalLayoutListener(object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
+                override fun onGlobalLayout() {
+                    if (!HeightDebug.enabled()) return
+                    val h = dv.height
+                    if (h > 0 && h != heightDebugLastLoggedHeight) {
+                        heightDebugLastLoggedHeight = h
+                        HeightDebug.log(
+                            "globalLayout (height changed or first)",
+                            this@LiquidGlassImeService,
+                            HeightDebug.windowSnapshot(this@LiquidGlassImeService, this@LiquidGlassImeService.window?.window, inputRootRef?.get())
+                        )
+                    }
+                }
+            })
+        }
         // Re-evaluate eligible image sources on every window show and refresh
         // the strip once the views exist (an early import may have finished
         // before onCreateInputView created the suggestion strip).
@@ -281,11 +306,32 @@ class LiquidGlassImeService : InputMethodService() {
      * without resizing the IME window.
      */
     private fun captureKeyboardHeight() {
-        if (capturedKeyboardHeightPx > 0) return
+        if (HeightDebug.enabled()) {
+            val imeWindow = getWindow()?.window
+            val root = inputRootRef?.get()
+            HeightDebug.log(
+                "capture.execute (guard=${capturedKeyboardHeightPx > 0})",
+                this,
+                HeightDebug.windowSnapshot(this, imeWindow, root)
+            )
+        }
+        if (capturedKeyboardHeightPx > 0) {
+            if (HeightDebug.enabled()) HeightDebug.log("capture.skipped (already captured)", this)
+            return
+        }
         val imeWindow = getWindow()?.window ?: return
         val measured = imeWindow.decorView.height
+        if (HeightDebug.enabled()) {
+            HeightDebug.log(
+                "capture.measured decorView.height=$measured root.height=${inputRootRef?.get()?.height ?: -1} attached=${inputRootRef?.get()?.isAttachedToWindow ?: false}",
+                this
+            )
+        }
         if (measured > 0) {
             capturedKeyboardHeightPx = measured
+            if (HeightDebug.enabled()) HeightDebug.log("capture.stored value=$measured", this)
+        } else {
+            if (HeightDebug.enabled()) HeightDebug.log("capture.not-stored (measured<=0)", this)
         }
     }
 
@@ -533,6 +579,7 @@ class LiquidGlassImeService : InputMethodService() {
     private var isSymbolsSecondPage = false
 
     override fun onCreateInputView(): View {
+        if (HeightDebug.enabled()) HeightDebug.log("onCreateInputView.begin", this)
         suggestionViews.clear()
         letterKeyButtons.clear()
         shiftKeyButton = null
@@ -590,6 +637,8 @@ class LiquidGlassImeService : InputMethodService() {
             else glassKeyboardSurface()
             elevation = dp(8).toFloat()
         }
+
+        if (HeightDebug.enabled()) HeightDebug.log("onCreateInputView.rootSetup", this, "rootHeight=${root.height} measuredHeight=${root.measuredHeight} padding=(${root.paddingLeft},${root.paddingTop},${root.paddingRight},${root.paddingBottom})")
 
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1170,6 +1219,7 @@ class LiquidGlassImeService : InputMethodService() {
         // first layout pass. This value is used by the clipboard panel and
         // emoji panel so they fill the same area without resizing the IME
         // window.
+        if (HeightDebug.enabled()) HeightDebug.log("onCreateInputView.scheduleCapture (site=onCreateInputView)", this)
         handler.post { captureKeyboardHeight() }
 
         // One-handed dock (repair group 4): shrink the keyboard to a screen
@@ -1178,6 +1228,7 @@ class LiquidGlassImeService : InputMethodService() {
         if (oneHandMode == OneHandModePolicy.OFF || KeyboardPrefs.isFloatingMode(this) ||
             isClipboardPanelVisible
         ) {
+            if (HeightDebug.enabled()) HeightDebug.log("onCreateInputView.return (oneHandOff/float/clipboard)", this, HeightDebug.windowSnapshot(this, window?.window, root))
             return bindHonorGlass(root)
         }
         val wrapper = FrameLayout(this).apply {
@@ -1211,6 +1262,7 @@ class LiquidGlassImeService : InputMethodService() {
                 }
             }
         )
+        if (HeightDebug.enabled()) HeightDebug.log("onCreateInputView.return (oneHandDocked)", this, HeightDebug.windowSnapshot(this, window?.window, wrapper))
         return bindHonorGlass(wrapper)
     }
 

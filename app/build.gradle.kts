@@ -31,6 +31,9 @@ android {
         }
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
     buildTypes {
         getByName("debug") {
             if (stableDebugKeystore.exists()) {
