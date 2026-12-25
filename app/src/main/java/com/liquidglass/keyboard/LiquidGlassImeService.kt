@@ -487,6 +487,8 @@ class LiquidGlassImeService : InputMethodService() {
     private var isCapsLock = false
     private var isSymbolsLayout = false
     internal var isEmojiPanelVisible = false
+    internal var emojiPreviousLanguageId: String? = null
+    internal var lastInsertedEmoji: String? = null
     internal var selectedEmojiCategory = "الوجوه"
     internal var emojiSearchQuery: String = ""
     internal var isStickerPanelVisible = false
@@ -742,7 +744,7 @@ class LiquidGlassImeService : InputMethodService() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply { leftMargin = dp(2); rightMargin = dp(2) }
         )
         clipboardDismissView = dismissChip
-        repeat(4) {
+        repeat(8) {
             val chip = makeActionButton("") { }
             chip.visibility = View.GONE
             // Real glass pill for the suggestion chip: a layered gradient on
@@ -1233,6 +1235,7 @@ class LiquidGlassImeService : InputMethodService() {
                 commitKeyboardText(KeyboardLayoutPolicy.commaKeyOutput(currentLanguage.isArabic))
             },
             onLongPress = {
+                emojiPreviousLanguageId = KeyboardPrefs.getLanguageId(this@LiquidGlassImeService)
                 isEmojiPanelVisible = true
                 setInputView(onCreateInputView())
             }
@@ -1871,6 +1874,12 @@ class LiquidGlassImeService : InputMethodService() {
         suggestionContainer?.visibility = if (suggestions.isEmpty()) View.GONE else View.VISIBLE
         clipboardDismissView?.visibility =
             if (suggestions.any { it.isClipboard() }) View.VISIBLE else View.GONE
+        val availableWidth = (suggestionContainer?.width ?: toolbarView?.width ?: 0).coerceAtLeast(0)
+        val maxVisibleChips = if (availableWidth > 0) {
+            SuggestionBarLayoutPolicy.visibleCount(availableWidth, dp(96))
+        } else {
+            suggestionViews.size
+        }
         // Gboard styling: the main candidate (first word suggestion, or the
         // first next-word after a space) is bold and a step larger; the
         // clipboard chip and weaker alternates stay regular weight.
@@ -1906,7 +1915,7 @@ class LiquidGlassImeService : InputMethodService() {
             }
             // Never render an image chip without its actual preview (no text
             // placeholder such as "صورة من الحافظة" where a thumbnail belongs).
-            val canShow = suggestion != null && (imageName == null || thumb != null)
+            val canShow = suggestion != null && (imageName == null || thumb != null) && index < maxVisibleChips
             chip.visibility = if (canShow) View.VISIBLE else View.GONE
             if (index == mainIndex) {
                 chip.typeface = android.graphics.Typeface.DEFAULT_BOLD

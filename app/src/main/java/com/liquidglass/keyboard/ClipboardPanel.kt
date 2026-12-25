@@ -117,14 +117,19 @@ import java.io.FileOutputStream
     internal fun LiquidGlassImeService.decodeClipboardEntriesFromPrefs(
         prefs: android.content.SharedPreferences
     ): List<ClipboardEntry> {
+        val now = System.currentTimeMillis()
+        val maxAgeHours = ClipboardRetentionPolicy.defaultDurationHours(ClipboardRetentionPolicy.Type.TEXT)
+        fun keep(entry: ClipboardEntry): Boolean =
+            entry.copiedAtMs <= 0L || !ClipboardRetentionPolicy.isExpired(entry.copiedAtMs, now, maxAgeHours)
         val v3 = prefs.getString("text_history_v3", null)
-        if (v3 != null) return ClipboardHistoryCodec.decodeEntries(v3)
+        if (v3 != null) return ClipboardHistoryCodec.decodeEntries(v3).filter(::keep)
         val v2 = prefs.getString("text_history_v2", null)
-        if (v2 != null) return ClipboardHistoryCodec.decodeEntries(v2)
+        if (v2 != null) return ClipboardHistoryCodec.decodeEntries(v2).filter(::keep)
         return prefs.getString("text_history", "").orEmpty()
             .split('|')
             .filter { it.isNotBlank() }
             .map { ClipboardEntry(it, 0L) }
+            .filter(::keep)
     }
 
     internal fun LiquidGlassImeService.captureClipboardTextHistory(
@@ -180,13 +185,19 @@ import java.io.FileOutputStream
             }
             if (captured.isEmpty()) return@execute
             val prefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
-            val previous = readClipboardEntries(prefs)
+            val now = System.currentTimeMillis()
+            val maxAgeHours = ClipboardRetentionPolicy.defaultDurationHours(ClipboardRetentionPolicy.Type.TEXT)
+            val previous = readClipboardEntries(prefs).filter { entry ->
+                entry.copiedAtMs <= 0L || !ClipboardRetentionPolicy.isExpired(entry.copiedAtMs, now, maxAgeHours)
+            }
             val updated = ClipboardHistoryCodec.mergeLatestEntries(
                 captured = captured,
                 previous = previous,
-                nowMs = System.currentTimeMillis(),
+                nowMs = now,
                 isNewCopy = isNewCopy
-            )
+            ).filter { entry ->
+                entry.copiedAtMs <= 0L || !ClipboardRetentionPolicy.isExpired(entry.copiedAtMs, now, maxAgeHours)
+            }
             if (updated.isEmpty()) return@execute
             prefs.edit()
                 .putString("text_history_v3", ClipboardHistoryCodec.encodeEntries(updated))
@@ -537,6 +548,7 @@ import java.io.FileOutputStream
                 setInputView(onCreateInputView())
             }), LinearLayout.LayoutParams(dp(32), dp(32)))
             actions.addView(iconBtn(R.drawable.ic_clip_delete, "إزالة من النسخ الحديثة", onClick =  {
+                if (!ClipboardTypePolicy.canDelete(ClipboardRetentionPolicy.Type.TEXT)) return@iconBtn
                 clipboardCaptureRequestId += 1
                 val keptEntries = historyAllEntries.filterNot { it.text == entry }
                 val kept = keptEntries.map { it.text }
@@ -572,10 +584,14 @@ import java.io.FileOutputStream
             // No arbitrary 1 KB filter: small valid images must still preview.
             // Missing/empty files are excluded; damaged files show a broken
             // placeholder and cannot be inserted until a valid preview exists.
+            val imageNow = System.currentTimeMillis()
+            val imageMaxAgeHours = ClipboardRetentionPolicy.defaultDurationHours(ClipboardRetentionPolicy.Type.IMAGE)
             val imageNames = (historyPrefs.getStringSet("images", emptySet()) ?: emptySet())
                 .filter { name ->
                     val candidate = java.io.File(imageDir, name)
-                    candidate.isFile && candidate.length() > 0L
+                    candidate.isFile && candidate.length() > 0L &&
+                        (candidate.lastModified() <= 0L ||
+                            !ClipboardRetentionPolicy.isExpired(candidate.lastModified(), imageNow, imageMaxAgeHours))
                 }
                 .let { names ->
                     val pinned = historyPrefs.getStringSet("pinned_images", emptySet()) ?: emptySet()
@@ -1244,6 +1260,7 @@ import java.io.FileOutputStream
     }
 
     internal fun LiquidGlassImeService.deleteClipboardImage(name: String) {
+        if (!ClipboardTypePolicy.canDelete(ClipboardRetentionPolicy.Type.IMAGE)) return
         val prefs = getSharedPreferences("mozera_smart_clipboard", Context.MODE_PRIVATE)
         imageExecutor.execute {
             val directory = File(filesDir, "clipboard-images")

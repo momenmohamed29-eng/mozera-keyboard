@@ -25,8 +25,12 @@ import android.text.TextWatcher
             gravity = Gravity.CENTER_VERTICAL
         }
         heading.addView(makeActionButton("ABC") {
+            val previous = emojiPreviousLanguageId
+            if (!previous.isNullOrBlank()) {
+                KeyboardPrefs.setLanguageId(this@createEmojiPanel, previous)
+            }
+            emojiPreviousLanguageId = null
             isEmojiPanelVisible = false
-            // Restore the previous language (repair group 8).
             setInputView(onCreateInputView())
         }.apply { textSize = 12f }, LinearLayout.LayoutParams(dp(44), dp(40)))
         heading.addView(TextView(this).apply {
@@ -65,9 +69,13 @@ import android.text.TextWatcher
         // Frequency-tracked recents: store "emoji:count" pairs.
         val freqMap = LinkedHashMap(EmojiFrequencyPolicy.decode(recentsRaw))
         val recents = EmojiFrequencyPolicy.sortedByFrequency(freqMap)
+        val frequentlyUsed = EmojiFrequencyPolicy.topN(freqMap, 32)
         val favorites = prefs.getStringSet("favorites", emptySet()).orEmpty().toList().sorted()
+        val recentsHeading = EmojiHeadingPolicy.recents(currentLanguage.isArabic)
+        val frequentlyUsedHeading = EmojiHeadingPolicy.frequentlyUsed(currentLanguage.isArabic)
         val categories = LinkedHashMap<String, List<String>>().apply {
-            put("الأخيرة", recents)
+            put(frequentlyUsedHeading, frequentlyUsed)
+            put(recentsHeading, recents)
             put("المفضلة", favorites)
             putAll(EmojiCatalog.categories)
         }
@@ -83,7 +91,7 @@ import android.text.TextWatcher
             gravity = Gravity.CENTER_VERTICAL
         }
         val categoryIcons = mapOf(
-            "الأخيرة" to "🕘", "المفضلة" to "⭐", "الوجوه" to "😀",
+            recentsHeading to "🕘", frequentlyUsedHeading to "🔥", "المفضلة" to "⭐", "الوجوه" to "😀",
             "الحب" to "❤️", "الإشارات" to "👋", "الحيوانات" to "🐻",
             "الطعام" to "🍔", "الأنشطة" to "⚽", "السفر" to "🚗",
             "الأشياء" to "💡", "الرموز" to "🔣"
@@ -155,7 +163,8 @@ import android.text.TextWatcher
                 isFocusable = true
                 setOnClickListener {
                     currentInputConnection?.commitText(emoji, 1)
-                    // Track frequency for recents.
+                    lastInsertedEmoji = emoji
+                    // Track frequency for recents once per selection.
                     val updated = EmojiFrequencyPolicy.increment(freqMap, emoji)
                     val encoded = EmojiFrequencyPolicy.encode(updated)
                     prefs.edit().putString("recent", encoded).apply()
@@ -187,6 +196,24 @@ import android.text.TextWatcher
         }
         gridScroll.addView(grid)
         panel.addView(gridScroll)
+        val repeatRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(4), dp(4), dp(2))
+        }
+        EmojiRepeatPolicy.REPEAT_COUNTS.forEach { count ->
+            repeatRow.addView(makeActionButton(EmojiRepeatPolicy.label(count)) {
+                val emoji = lastInsertedEmoji ?: return@makeActionButton
+                currentInputConnection?.commitText(EmojiRepeatPolicy.repeat(emoji, count), 1)
+                // Count one insertion event, not [count] events.
+                val updated = EmojiFrequencyPolicy.increment(freqMap, emoji)
+                prefs.edit().putString("recent", EmojiFrequencyPolicy.encode(updated)).apply()
+            }.apply { textSize = 12f }, LinearLayout.LayoutParams(dp(44), dp(32)).apply {
+                leftMargin = dp(3); rightMargin = dp(3)
+            })
+        }
+        panel.addView(repeatRow)
+
         panel.addView(TextView(this).apply {
             text = "اضغط لإدراج • اضغط مطولًا للحذف • ابحث أعلاه"
             textSize = 10f

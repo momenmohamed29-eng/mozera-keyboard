@@ -8,12 +8,7 @@ concurrency:
 
 on:
   push:
-    branches: [ dev/keyboard-foundation ]
-  # Scheduled quality pass. GitHub executes schedule events from the repository's
-  # default branch; this schedule becomes active only after this workflow is
-  # present on that default branch.
-  schedule:
-    - cron: "23 */6 * * *"
+    branches: [ dev/keyboard-foundation, freebuff/mozera-repairs ]
   workflow_dispatch:
 
 permissions:
@@ -84,6 +79,16 @@ jobs:
             exit 1
           fi
 
+      - name: Compile Kotlin sources
+        run: |
+          for attempt in 1 2 3; do
+            if gradle compileDebugKotlin -PmozeraOfflineDictionaries=true --stacktrace; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep $((attempt * 20)); fi
+          done
+          exit 1
+
       - name: Run unit tests
         run: |
           for attempt in 1 2 3; do
@@ -130,3 +135,5 @@ jobs:
         with:
           name: liquid-glass-keyboard-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
+          if-no-files-found: error
