@@ -180,6 +180,30 @@ Remaining:
 
 ---
 
+TAKEOVER UPDATE — 2026-12-25 (Buffy, batch 8)
+---------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- HEAD: (pending commit)
+- Previous HEAD: f083ec2049ffa4e7f68ff498a404c7f4e8a50462
+
+Implemented (batch 8):
+1. Emoji multilingual keyword dictionary:
+   - EmojiKeywordDictionary.kt (new): shared multilingual keywords including required mappings.
+   - EmojiSearchPolicy.defaultKeywords() now merges the dictionary.
+   - EmojiPanel.kt: recents parsing/tracking/deletion refactored to use EmojiFrequencyPolicy.
+2. Clipboard retention policy (new): ClipboardRetentionPolicy.kt — per-type durations (text 72h, image 168h, other 24h) + expiry check + overrides.
+3. Clipboard type-aware deletion (new): ClipboardTypePolicy.kt.
+4. Advanced suggestion bar layout (new): SuggestionBarLayoutPolicy.kt — visible count by width + scroll/in-place.
+5. Emoji repeat (new): EmojiRepeatPolicy.kt — ×3/×5/×10.
+6. Emoji frequency (new): EmojiFrequencyPolicy.kt — frequency ordering + encode/decode.
+7. Emoji headings (new): EmojiHeadingPolicy.kt — localized "الأكثر استخدامًا"/"Frequently Used".
+
+Tests: 445 JVM tests, 0 failures (403 + 42 new).
+Build: compileDebugKotlin BUILD SUCCESSFUL.
+Lint: lintDebug 0 errors.
+
 TAKEOVER UPDATE — 2026-12-25 (Buffy, batch 4-7)
 ---------------------------------------------
 

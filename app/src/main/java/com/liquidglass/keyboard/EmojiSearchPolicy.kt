@@ -50,13 +50,17 @@ object EmojiSearchPolicy {
             .map { it.first }
     }
 
-    /** Build a default keyword map from the catalog categories (category name as keyword). */
+    /** Build a default keyword map from the catalog categories (category name as keyword)
+     *  merged with the shared multilingual dictionary. */
     fun defaultKeywords(): Map<String, List<String>> {
         val map = LinkedHashMap<String, MutableList<String>>()
         for ((category, emojis) in EmojiCatalog.categories) {
             for (emoji in emojis) {
                 map.getOrPut(emoji) { mutableListOf() }.add(category)
             }
+        }
+        for ((emoji, keywords) in EmojiKeywordDictionary.entries) {
+            map.getOrPut(emoji) { mutableListOf() }.addAll(keywords)
         }
         return map
     }

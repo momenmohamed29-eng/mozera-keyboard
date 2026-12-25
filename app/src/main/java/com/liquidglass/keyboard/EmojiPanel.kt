@@ -61,16 +61,10 @@ import android.text.TextWatcher
         panel.addView(heading)
 
         val prefs = getSharedPreferences("mozera_emoji", Context.MODE_PRIVATE)
-        val recentsRaw = prefs.getString("recent", "").orEmpty().split("|").filter { it.isNotBlank() }
+        val recentsRaw = prefs.getString("recent", "").orEmpty()
         // Frequency-tracked recents: store "emoji:count" pairs.
-        val freqMap = LinkedHashMap<String, Int>()
-        recentsRaw.forEach { token ->
-            val parts = token.split(":")
-            val emoji = parts.getOrElse(0) { "" }
-            val count = parts.getOrElse(1) { "1" }.toIntOrNull() ?: 1
-            if (emoji.isNotBlank()) freqMap[emoji] = (freqMap[emoji] ?: 0) + count
-        }
-        val recents = freqMap.entries.sortedByDescending { it.value }.map { it.key }
+        val freqMap = LinkedHashMap(EmojiFrequencyPolicy.decode(recentsRaw))
+        val recents = EmojiFrequencyPolicy.sortedByFrequency(freqMap)
         val favorites = prefs.getStringSet("favorites", emptySet()).orEmpty().toList().sorted()
         val categories = LinkedHashMap<String, List<String>>().apply {
             put("الأخيرة", recents)
@@ -162,19 +156,15 @@ import android.text.TextWatcher
                 setOnClickListener {
                     currentInputConnection?.commitText(emoji, 1)
                     // Track frequency for recents.
-                    val updated = LinkedHashMap(freqMap)
-                    updated[emoji] = (updated[emoji] ?: 0) + 1
-                    val encoded = updated.entries.joinToString("|") { "${it.key}:${it.value}" }
+                    val updated = EmojiFrequencyPolicy.increment(freqMap, emoji)
+                    val encoded = EmojiFrequencyPolicy.encode(updated)
                     prefs.edit().putString("recent", encoded).apply()
                 }
                 setOnLongClickListener {
                     // Delete: remove from recents/favorites.
-                    val recentsSet = prefs.getString("recent", "").orEmpty()
-                        .split("|").mapNotNull { token ->
-                            val parts = token.split(":")
-                            if (parts.getOrElse(0) { "" } == emoji) null else token
-                        }
-                    prefs.edit().putString("recent", recentsSet.joinToString("|")).apply()
+                    val updatedCounts = EmojiFrequencyPolicy.decode(prefs.getString("recent", "").orEmpty())
+                        .toMutableMap().apply { remove(emoji) }
+                    prefs.edit().putString("recent", EmojiFrequencyPolicy.encode(updatedCounts)).apply()
                     val favs = prefs.getStringSet("favorites", emptySet()).orEmpty().toMutableSet()
                     favs.remove(emoji)
                     prefs.edit().putStringSet("favorites", favs).apply()
