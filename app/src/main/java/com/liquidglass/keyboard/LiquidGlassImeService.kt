@@ -109,7 +109,7 @@ class LiquidGlassImeService : InputMethodService() {
                 needsInputViewRefresh = true
                 if (isInputViewShown) {
                     needsInputViewRefresh = false
-                    setInputView(onCreateInputView())
+                    scheduleInputViewRebuild()
                 }
             }
         }
@@ -142,7 +142,7 @@ class LiquidGlassImeService : InputMethodService() {
         // panel left open. Only UI session state resets; language and all
         // persistent settings stay untouched.
         if (resetTransientInputState()) {
-            handler.post { setInputView(onCreateInputView()) }
+            scheduleInputViewRebuild()
         }
         // Adaptive labels: resume cross-layer colour sampling on the live
         // keyboard (stopped when the input view finished last time).
@@ -187,7 +187,7 @@ class LiquidGlassImeService : InputMethodService() {
             // every keyboard open. Full view reconstruction on each focus was
             // causing avoidable jank and input latency.
             needsInputViewRefresh = false
-            handler.post { setInputView(onCreateInputView()) }
+            scheduleInputViewRebuild()
         }
     }
     override fun onWindowShown() {
@@ -261,6 +261,45 @@ class LiquidGlassImeService : InputMethodService() {
         clipboardAddingFolder = false
         stopInlineVoice(cancel = true)
         return hadOpenUi
+    }
+
+    /** Schedule a single, coalesced full-view rebuild. Returns true if a
+     *  rebuild was actually scheduled (false if one is already pending or
+     *  the handler is no longer able to post). */
+    internal fun scheduleInputViewRebuild(): Boolean {
+        if (inputViewRebuildScheduled) return false
+        inputViewRebuildScheduled = true
+        val posted = handler.post {
+            inputViewRebuildScheduled = false
+            setInputView(onCreateInputView())
+        }
+        if (!posted) {
+            // The handler is dead (e.g. during teardown). Reset the flag so
+            // a future request on a live handler is not permanently blocked.
+            inputViewRebuildScheduled = false
+        }
+        return posted
+    }
+
+    /** Refresh letter-key case in place (without full rebuild) when shift
+     *  state changes. When no letter keys are tracked (Arabic, symbols, or
+     *  a panel transition) there is nothing to refresh; the view is already
+     *  rebuilt on layout/mode transitions, so no full rebuild is needed here. */
+    internal fun refreshLetterCase() {
+        val upper = !currentLanguage.isArabic && !isSymbolsLayout &&
+            (isShiftActive || isCapsLock)
+        letterKeyButtons.forEach { view ->
+            if (view is TextView) {
+                val original = view.tag?.toString()
+                if (original != null) {
+                    view.text = if (upper) original.uppercase() else original
+                }
+            }
+        }
+        // Keep the shift key's own label in sync with caps-lock state.
+        shiftKeyButton?.let { btn ->
+            if (btn is TextView) btn.text = if (isCapsLock) "⇪" else "⇧"
+        }
     }
 
     @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
@@ -382,6 +421,15 @@ class LiquidGlassImeService : InputMethodService() {
     internal var voiceIsListening = false
     private var pendingVoiceStart = false
     internal var needsInputViewRefresh = false
+    /** Coalesces duplicate rebuild requests so a single rebuild never stacks
+     *  behind a previous one. Set true before posting and cleared inside the
+     *  runnable; while true, further posts are skipped. */
+    @Volatile private var inputViewRebuildScheduled = false
+    /** Tracks letter-key buttons created during onCreateInputView so the
+     *  shift auto-off path can refresh their case without rebuilding the
+     *  whole keyboard view. */
+    private val letterKeyButtons = mutableListOf<View>()
+    private var shiftKeyButton: View? = null
     internal var voiceTranscript = ""
     internal var voiceStatus = "جاهز للاستماع"
     internal var voiceHasComposingText = false
@@ -460,6 +508,8 @@ class LiquidGlassImeService : InputMethodService() {
 
     override fun onCreateInputView(): View {
         suggestionViews.clear()
+        letterKeyButtons.clear()
+        shiftKeyButton = null
         lastRenderedSuggestions = emptyList()
         // Leaving the clipboard resets its inline flows.
         if (!isClipboardPanelVisible) {
@@ -736,15 +786,19 @@ class LiquidGlassImeService : InputMethodService() {
 
             // Shift is meaningful only for English letters.
             if (rowIndex == 2 && !isSymbolsLayout && !currentLanguage.isArabic) {
-                rowLayout.addView(makeUtilityKey(if (isCapsLock) "⇪" else "⇧") {
+                val shiftKey = makeUtilityKey(if (isCapsLock) "⇪" else "⇧") {
                     if (isShiftActive) {
                         isCapsLock = !isCapsLock
                         isShiftActive = isCapsLock
                     } else {
                         isShiftActive = true
                     }
-                    setInputView(onCreateInputView())
-                }, weightedKey(KeyboardLayoutPolicy.SHIFT_WEIGHT))
+                    // Refresh labels in place instead of rebuilding the whole
+                    // keyboard view.
+                    refreshLetterCase()
+                }
+                shiftKeyButton = shiftKey
+                rowLayout.addView(shiftKey, weightedKey(KeyboardLayoutPolicy.SHIFT_WEIGHT))
             }
 
             val visualKeys = KeyboardLanguages.visualKeysForDisplay(currentLanguage, rowIndex, row)
@@ -752,13 +806,23 @@ class LiquidGlassImeService : InputMethodService() {
                 val label = if (!currentLanguage.isArabic && !isSymbolsLayout && (isShiftActive || isCapsLock)) {
                     key.uppercase()
                 } else key
-                rowLayout.addView(makeKeyButton(label) {
-                    commitKeyboardText(label)
+                val btn = makeKeyButton(label) {
+                    // Compute label at tap time so shift auto-off is reflected.
+                    val tapLabel = if (!currentLanguage.isArabic && !isSymbolsLayout &&
+                            (isShiftActive || isCapsLock)) key.uppercase() else key
+                    commitKeyboardText(tapLabel)
                     if (isShiftActive && !isCapsLock && !currentLanguage.isArabic) {
                         isShiftActive = false
-                        setInputView(onCreateInputView())
+                        refreshLetterCase()
                     }
-                }, weightedKey(1f))
+                }
+                // Track letter keys so shift auto-off can refresh their case
+                // without rebuilding the whole keyboard view.
+                if (!currentLanguage.isArabic && !isSymbolsLayout) {
+                    btn.tag = key
+                    letterKeyButtons.add(btn)
+                }
+                rowLayout.addView(btn, weightedKey(1f))
             }
 
             if (rowIndex == 1 && !isSymbolsLayout && !currentLanguage.isArabic) {
