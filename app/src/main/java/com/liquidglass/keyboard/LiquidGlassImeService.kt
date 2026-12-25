@@ -245,7 +245,13 @@ class LiquidGlassImeService : InputMethodService() {
     override fun onFinishInputView(finishingInput: Boolean) {
         dismissKeyPreview()
         HonorGlassBridge.stop()
-        if (isTranslationPanelVisible) finishLiveTranslation()
+        if (isTranslationPanelVisible) {
+            finishLiveTranslation()
+            liveTranslationController?.close()
+            liveTranslationController = null
+        }
+        // Reset transient UI so a reopen always starts on the letters page.
+        resetTransientInputState()
         // No background monitoring or delayed retries while the keyboard is closed.
         isImeSessionActive = false
         handler.removeCallbacks(screenshotRetryShort)
