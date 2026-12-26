@@ -917,7 +917,7 @@ TAKEOVER UPDATE — 2026-12-26 (Buffy, batch 13 corrective completion, revision 
 Git state:
 - Branch: freebuff/mozera-repairs
 - Batch 13 corrective starting HEAD: c68ba92167173d314a61555183a0553164af519c
-- Batch 13 corrective implementation commit: 1daab48013b99a1d34c0beaaab32469cf8e9cc9b
+- Batch 13 corrective implementation commit: b6e6a40c980214d1b54d5955e7eb02c702ea2c61
 - Documentation commit: separate commit directly on top of the code commit;
   run `git rev-parse HEAD` for the exact branch tip after docs commit.
 - Protected untracked paths preserved untouched: dist/,
@@ -978,7 +978,7 @@ Verification:
   53 warnings
 - assembleDebug: BUILD SUCCESSFUL
 - APK: app/build/outputs/apk/debug/app-debug.apk
-- APK SHA-256: c0542c31730a803fed2d6938eb6edc1771b2a81d5570d872c88a22d21d8f9ac8
+- APK SHA-256: 315c5d687a76ec5d4816ea3d0b889e2a87334761b993bb599827dcc58a133ec2
 - Device/emulator verification: NOT RUN / PENDING. No physical device or
   emulator available; no instrumentation tests run. Horizontal swipe feel, tap
   reliability after scroll, parent interception, multi-touch and rebuild

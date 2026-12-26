@@ -431,7 +431,7 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 
 - Branch: freebuff/mozera-repairs
 - Starting HEAD: c68ba92167173d314a61555183a0553164af519c
-- Code commit: 1daab48013b99a1d34c0beaaab32469cf8e9cc9b
+- Code commit: b6e6a40c980214d1b54d5955e7eb02c702ea2c61
 - Documentation commit: separate commit on top of the code commit.
 - Scope: suggestion strip gesture safety (touch dispatch, pointer handling,
   latched drag, async rebind safety, hide termination, strict horizontal
@@ -453,7 +453,7 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Tests: 542 total, 0 failures, 0 errors, 0 skipped (was 541; +1 tie rule).
 - Build: compileDebugKotlin success; lint 0 errors / 53 warnings; assembleDebug
   success.
-- APK SHA-256: c0542c31730a803fed2d6938eb6edc1771b2a81d5570d872c88a22d21d8f9ac8
+- APK SHA-256: 315c5d687a76ec5d4816ea3d0b889e2a87334761b993bb599827dcc58a133ec2
 - Robolectric/instrumentation dispatch tests: NOT RUN (no emulator/Robolectric).
 - Device/emulator verification: NOT RUN / PENDING.
 - Batch 13 status: OPEN (dispatch/device evidence unavailable).
