@@ -1033,3 +1033,48 @@ Gate status (Batch 13 corrective):
 
 Final decision: Batch 13 OPEN (Android dispatch/device verification unavailable
 and not proven; no claim of closure).
+
+TAKEOVER UPDATE — 2026-12-26 (Buffy, learning privacy repair)
+-------------------------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- Starting HEAD for this repair: 06591ea3136d40fc86483c7ee90a9d5d64e33c20
+- Code commit: e8375ec23e3a3623b52835895629c5efce03dafe
+- Documentation commit: separate commit on top of the code commit.
+
+Scope:
+- ISSUE-029 NextWordStore encryption.
+- ISSUE-030 centralized learning gate.
+- ISSUE-031 first-occurrence learning.
+- ISSUE-034 PersonalLexiconStore data safety.
+
+Changes:
+- NextWordStore now uses Android Keystore AES-GCM, versioned encrypted
+  SharedPreferences, idempotent legacy plaintext migration, verified read-back,
+  thread-safe cache invalidation, and failure preservation.
+- PersonalLexiconStore distinguishes absent data from decryption failure,
+  preserves ciphertext, blocks writes after failure, and protects all mutation
+  paths. Explicit clear remains the destructive action.
+- Added LocalKeyProvider (Android Keystore plus in-memory test provider) and
+  StorageState tracking.
+- Added LearningEligibilityPolicy with aliases and context/editor overloads.
+  Automatic writers in LiquidGlassImeService are routed through it.
+- Master learning off blocks all automatic learning; personal-data off blocks
+  email/phone; sensitive editors and clipboard paste are excluded.
+- First occurrence is now eligible for personalization; word suggestion no
+  longer requires two uses.
+- KeyboardPrefs no longer erases personal data when a toggle is turned off.
+- Clipboard paste sets an origin flag so pasted text cannot train stores.
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: 546 tests, 0 failures,
+  0 errors, 0 skipped
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors,
+  57 warnings
+- assembleDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL
+- APK SHA-256: f2a27f4f45aa21fe53b727d013c76a67d39519f2af7ea60f368ddb9ff88fcbb6
+
+NOT VERIFIED ON DEVICE OR EMULATOR: Android Keystore behavior, migration on a
+real device, and typing latency were not observed here.

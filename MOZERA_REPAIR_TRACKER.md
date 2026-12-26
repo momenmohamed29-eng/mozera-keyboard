@@ -457,3 +457,23 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Robolectric/instrumentation dispatch tests: NOT RUN (no emulator/Robolectric).
 - Device/emulator verification: NOT RUN / PENDING.
 - Batch 13 status: OPEN (dispatch/device evidence unavailable).
+
+### 2026-12-26 — Learning privacy repair (Buffy): ISSUE-029/030/031/034
+
+Code commit: e8375ec23e3a3623b52835895629c5efce03dafe (docs commit follows)
+- ISSUE-029: NextWordStore migrated from plaintext SharedPreferences to
+  Android Keystore AES-GCM with versioned encrypted storage, idempotent
+  legacy migration, verified read-back, and failure preservation.
+- ISSUE-034: PersonalLexiconStore now distinguishes absent data from
+  decryption failure, preserves ciphertext, blocks writes after failure, and
+  requires explicit clear for destructive reset.
+- ISSUE-030: Added LearningEligibilityPolicy (aliases: LearningGate,
+  LearningGatePolicy, LearningPolicy) and routed automatic writers through it.
+- ISSUE-031: First valid occurrence now begins learning; personal words no
+  longer require two uses before suggestion.
+- User controls: disabling learning no longer erases existing data; explicit
+  erase remains available. Labels updated.
+- Verification: 546 unit tests, 0 failures; lint 0 errors / 57 warnings;
+  assembleDebug success; APK SHA-256
+  f2a27f4f45aa21fe53b727d013c76a67d39519f2af7ea60f368ddb9ff88fcbb6.
+- Device/emulator verification: NOT RUN / PENDING.
