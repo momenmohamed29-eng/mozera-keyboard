@@ -920,6 +920,31 @@ class LiquidGlassImeService : InputMethodService() {
         suggestionScroll.addView(suggestions)
         suggestionStrip = suggestions
         suggestionContainer = suggestionScroll
+        // Track horizontal drags so a scroll that ends over a chip cannot be
+        // mistaken for a tap (accidental suggestion selection).
+        suggestionScroll.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    suggestionScrollDistancePx = 0
+                    suggestionScrollLastX = event.x.toInt()
+                    suggestionScrollInProgress = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val x = event.x.toInt()
+                    suggestionScrollDistancePx += kotlin.math.abs(x - suggestionScrollLastX)
+                    suggestionScrollLastX = x
+                    if (SuggestionTouchPolicy.shouldSuppressClick(suggestionScrollDistancePx)) {
+                        suggestionScrollInProgress = true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!SuggestionTouchPolicy.shouldSuppressClick(suggestionScrollDistancePx)) {
+                        suggestionScrollInProgress = false
+                    }
+                }
+            }
+            false
+        }
         // Measured strip width arrives after the first layout pass. Re-render
         // once with the real width (no per-keystroke estimate or layout loop).
         suggestionScroll.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
@@ -2009,6 +2034,9 @@ class LiquidGlassImeService : InputMethodService() {
     }
 
     private var suggestionStripWidthPx = 0
+    private var suggestionScrollInProgress = false
+    private var suggestionScrollDistancePx = 0
+    private var suggestionScrollLastX = 0
     private var lastRenderedStripWidthPx = -1
 
     private fun renderSuggestions(suggestions: List<KeyboardSuggestion>) {
@@ -2083,6 +2111,14 @@ class LiquidGlassImeService : InputMethodService() {
                 false
             }
             chip.setOnClickListener {
+                // Suppress accidental selection after a horizontal drag/scroll.
+                if (suggestionScrollInProgress ||
+                    SuggestionTouchPolicy.shouldSuppressClick(suggestionScrollDistancePx)
+                ) {
+                    suggestionScrollInProgress = false
+                    suggestionScrollDistancePx = 0
+                    return@setOnClickListener
+                }
                 val selected = suggestions.getOrNull(index) ?: return@setOnClickListener
                 val translationEditor = translationInputField?.takeIf { isTranslationPanelVisible }
                 if (translationEditor != null) {
