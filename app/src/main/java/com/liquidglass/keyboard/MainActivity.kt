@@ -436,12 +436,16 @@ class MainActivity : AppCompatActivity() {
         privacy.addView(infoRow("تشفير القاموس الشخصي", "الكلمات والإيميلات وأرقام الهاتف التي تسمح بحفظها تُخزّن مشفّرة على هذا الجهاز فقط، ولا تتم مزامنتها أو إرسالها. إيقاف حفظ البيانات الشخصية يوقف التعلّم؛ البيانات المحفوظة تبقى حتى مسحها صراحة."))
         privacy.addView(actionButton("مسح كل ما تعلّمه MOZERA", "⌫") {
             AlertDialog.Builder(this)
-                .setTitle("مسح القاموس الشخصي")
-                .setMessage("سيتم حذف الكلمات والإيميلات وأرقام الهاتف التي تعلّمها MOZERA من هذا الجهاز.")
+                .setTitle("مسح جميع البيانات المُتعلَّمة")
+                .setMessage("سيتم حذف جميع الكلمات والإيميلات وأرقام الهاتف وارتباطات الكلمات التالية التي تعلّمها MOZERA من هذا الجهاز، بما في ذلك الذاكرة المؤقتة وطوابير التعلّم.")
                 .setNegativeButton("إلغاء", null)
                 .setPositiveButton("مسح") { _, _ ->
-                    PersonalLexiconStore.clear(this)
-                    android.widget.Toast.makeText(this, "تم مسح القاموس الشخصي.", android.widget.Toast.LENGTH_SHORT).show()
+                    val result = LearningDataEraser.eraseAll(this)
+                    if (result.success) {
+                        android.widget.Toast.makeText(this, "تم مسح جميع البيانات المُتعلَّمة.", android.widget.Toast.LENGTH_SHORT).show()
+                    } else {
+                        android.widget.Toast.makeText(this, "فشل مسح بعض البيانات: ${result.failedStores.joinToString()}. حاول مرة أخرى.", android.widget.Toast.LENGTH_LONG).show()
+                    }
                 }
                 .show()
         })

@@ -233,14 +233,10 @@ internal object PersonalLexiconStore {
             storageState = StorageState.ABSENT
             dataGeneration++
         }
-        persistExecutor.execute {
-            runCatching {
-                context.applicationContext
-                    .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .edit().remove(KEY_DATA).commit()
-                keyProvider.deleteKey(KEY_ALIAS)
-            }
-        }
+        val commitOk = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().remove(KEY_DATA).commit()
+        if (commitOk) keyProvider.deleteKey(KEY_ALIAS)
     }
 
     fun clearPersonalData(context: Context) {
@@ -296,16 +292,34 @@ internal object PersonalLexiconStore {
             cachedEntries = null
             return mutableMapOf()
         }
-        val entries = decrypted.lineSequence().mapNotNull { line ->
-            val parts = line.split('\t')
-            if (parts.size != 3) return@mapNotNull null
-            val kind = runCatching { PersonalEntryKind.valueOf(parts[0]) }.getOrNull() ?: return@mapNotNull null
-            val count = parts[1].toIntOrNull()?.coerceAtLeast(1) ?: return@mapNotNull null
-            val value = runCatching {
-                String(Base64.decode(parts[2], Base64.NO_WRAP or Base64.URL_SAFE), StandardCharsets.UTF_8)
-            }.getOrNull()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            value to PersonalEntry(value, kind, count)
-        }.toMap().toMutableMap()
+        val parsed = runCatching {
+            val result = LinkedHashMap<String, PersonalEntry>()
+            val seen = HashSet<String>()
+            for (line in decrypted.lineSequence()) {
+                if (line.isEmpty()) continue
+                val parts = line.split('\t')
+                if (parts.size != 3) return@runCatching null
+                val kind = runCatching { PersonalEntryKind.valueOf(parts[0]) }.getOrNull() ?: return@runCatching null
+                val countRaw = parts[1].toIntOrNull() ?: return@runCatching null
+                if (countRaw < 1 || countRaw > 1_000_000) return@runCatching null
+                val value = runCatching {
+                    String(Base64.decode(parts[2], Base64.NO_WRAP or Base64.URL_SAFE), StandardCharsets.UTF_8)
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: return@runCatching null
+                if (value.length > 60) return@runCatching null
+                if (value in seen) return@runCatching null
+                seen.add(value)
+                result[value] = PersonalEntry(value, kind, countRaw)
+            }
+            if (result.size > MAX_ENTRIES) return@runCatching null
+            result
+        }.getOrNull()
+        if (parsed == null) {
+            storageState = StorageState.FAILED
+            cachedCipher = encrypted
+            cachedEntries = null
+            return mutableMapOf()
+        }
+        val entries = parsed
         storageState = StorageState.OK
         cachedEntries = entries
         cachedCipher = encrypted

@@ -1646,7 +1646,12 @@ class LiquidGlassImeService : InputMethodService() {
         // Learn only after a completed token boundary. Password and no-learning
         // fields are excluded by isSensitiveEditor(); personal identifiers have
         // their own explicit opt-in, separate from ordinary vocabulary learning.
-        val learningOrigin = if (clipboardPasteInProgress) LearningOrigin.CLIPBOARD_PASTE else LearningOrigin.TYPED
+        val learningOrigin = when {
+            clipboardPasteInProgress -> LearningOrigin.CLIPBOARD_PASTE
+            systemPasteInProgress -> LearningOrigin.SYSTEM_PASTE
+            voiceInsertInProgress -> LearningOrigin.VOICE
+            else -> LearningOrigin.TYPED
+        }
         if (newSelStart > oldSelStart && !isSensitiveEditor()) {
             val learnWords = KeyboardPrefs.isPersonalLearningEnabled(this)
             val learnPersonalData = KeyboardPrefs.isPersonalDataLearningEnabled(this)
@@ -1654,7 +1659,10 @@ class LiquidGlassImeService : InputMethodService() {
                 val before = currentInputConnection?.getTextBeforeCursor(160, 0)?.toString().orEmpty()
                 val boundary = before.lastOrNull()
                 if (boundary != null && (boundary.isWhitespace() || boundary in ".,;:!?؟،")) {
-                    runCatching {
+                    val editorInfoSnapshot = currentInputEditorInfo
+                    val originSnapshot = learningOrigin
+                    learningExecutor.execute {
+                        runCatching {
                         PersonalLexiconPolicy.completedToken(before)?.let { token ->
                             val tokenCategory = PersonalLexiconPolicy.classify(token, learnPersonalData, learnWords)
                             if (tokenCategory != null) {
@@ -1664,16 +1672,15 @@ class LiquidGlassImeService : InputMethodService() {
                                     PersonalEntryKind.WORD -> LearningCategory.WORD
                                 }
                                 if (LearningEligibilityPolicy.canLearn(
+                                        editorInfo = editorInfoSnapshot,
                                         masterEnabled = learnWords,
                                         personalDataEnabled = learnPersonalData,
-                                        sensitiveEditor = false,
-                                        noPersonalizedLearning = false,
-                                        origin = learningOrigin,
+                                        origin = originSnapshot,
                                         category = category
                                     )
                                 ) {
                                     PersonalLexiconStore.learnCompletedToken(
-                                        this,
+                                        this@LiquidGlassImeService,
                                         token,
                                         allowPersonalData = learnPersonalData,
                                         allowWords = learnWords
@@ -1681,37 +1688,36 @@ class LiquidGlassImeService : InputMethodService() {
                                 }
                             }
                             if (learnWords && LearningEligibilityPolicy.canLearn(
+                                                                        editorInfo = editorInfoSnapshot,
                                     masterEnabled = learnWords,
-                                    personalDataEnabled = learnPersonalData,
-                                    sensitiveEditor = false,
-                                    noPersonalizedLearning = false,
-                                    origin = learningOrigin,
-                                    category = LearningCategory.PHRASE
+                                        personalDataEnabled = learnPersonalData,
+                                        origin = originSnapshot,
+                                        category = LearningCategory.PHRASE
                                 )
                             ) {
                                 // Multi-word names/expressions (e.g. «محمد عبد الرحيم»)
                                 // are learned as one unit after one valid use.
                                 PersonalLexiconPolicy.completedPhrase(before)?.let { phrase ->
-                                    PersonalLexiconStore.learnCompletedPhrase(this, phrase, allowWords = true)
+                                    PersonalLexiconStore.learnCompletedPhrase(this@LiquidGlassImeService, phrase, allowWords = true)
                                 }
                             }
                             if (learnWords) {
                                 val prevWord = before.dropLast(token.length).trimEnd()
                                     .split(whitespacePattern).lastOrNull()
                                 if (prevWord != null && LearningEligibilityPolicy.canLearn(
+                                        editorInfo = editorInfoSnapshot,
                                         masterEnabled = learnWords,
                                         personalDataEnabled = learnPersonalData,
-                                        sensitiveEditor = false,
-                                        noPersonalizedLearning = false,
-                                        origin = learningOrigin,
+                                        origin = originSnapshot,
                                         category = LearningCategory.NEXT_WORD
                                     )
                                 ) {
-                                    NextWordStore.learn(this, prevWord, token)
+                                    NextWordStore.learn(this@LiquidGlassImeService, prevWord, token)
                                 }
                             }
                         }
                     }
+                    }  // close learningExecutor.execute
                 }
             }
         }
@@ -1781,9 +1787,15 @@ class LiquidGlassImeService : InputMethodService() {
     /** Undo stack for automatic corrections (user bug B). Main thread only. */
     private val correctionHistory = CorrectionHistory()
     @Volatile private var clipboardPasteInProgress = false
+    @Volatile private var systemPasteInProgress = false
+    @Volatile internal var voiceInsertInProgress = false
     /** Correction math never blocks the space key (user bug A). */
     private val correctionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "MOZERA-Autocorrect").apply { isDaemon = true }
+    }
+    /** Personal-learning writes never block the IME main thread. */
+    private val learningExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "MOZERA-Learning").apply { isDaemon = true }
     }
     /** Suggestion ranking/prediction never blocks key input (user bug A). */
     private val suggestionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
@@ -2416,10 +2428,9 @@ class LiquidGlassImeService : InputMethodService() {
                             val lastBefore = before.dropLast(selected.replaceLength.coerceAtMost(before.length))
                                 .trimEnd().substringAfterLast(' ')
                             if (lastBefore.isNotEmpty() && LearningEligibilityPolicy.canLearn(
+                                    editorInfo = currentInputEditorInfo,
                                     masterEnabled = KeyboardPrefs.isPersonalLearningEnabled(this@LiquidGlassImeService),
                                     personalDataEnabled = KeyboardPrefs.isPersonalDataLearningEnabled(this@LiquidGlassImeService),
-                                    sensitiveEditor = isSensitiveEditor(),
-                                    noPersonalizedLearning = false,
                                     origin = LearningOrigin.ACCEPTED_SUGGESTION,
                                     category = LearningCategory.NEXT_WORD
                                 )) {
@@ -2513,10 +2524,9 @@ class LiquidGlassImeService : InputMethodService() {
         runCatching {
             if (edit.typedWord.isNotBlank() && !isSensitiveEditor() &&
                 LearningEligibilityPolicy.canLearn(
+                    editorInfo = currentInputEditorInfo,
                     masterEnabled = KeyboardPrefs.isPersonalLearningEnabled(this),
                     personalDataEnabled = KeyboardPrefs.isPersonalDataLearningEnabled(this),
-                    sensitiveEditor = false,
-                    noPersonalizedLearning = false,
                     origin = LearningOrigin.UNDO,
                     category = LearningCategory.WORD
                 )
@@ -2715,6 +2725,10 @@ class LiquidGlassImeService : InputMethodService() {
             if (isSensitiveEditor()) {
                 showToolbarMessage("أدوات النص متوقفة داخل الحقول الحساسة.")
                 return@makeActionButton
+            }
+            if (id == android.R.id.paste) {
+                systemPasteInProgress = true
+                handler.postDelayed({ systemPasteInProgress = false }, 500)
             }
             currentInputConnection?.performContextMenuAction(id)
         }
@@ -3534,6 +3548,7 @@ class LiquidGlassImeService : InputMethodService() {
         suggestionRequestId += 1
         clipboardCaptureRequestId += 1
         correctionExecutor.shutdownNow()
+        learningExecutor.shutdownNow()
         suggestionExecutor.shutdownNow()
         clipboardExecutor.shutdownNow()
         imageExecutor.shutdownNow()

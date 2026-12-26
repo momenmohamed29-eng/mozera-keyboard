@@ -64,7 +64,11 @@ import android.widget.TextView
         }, LinearLayout.LayoutParams(dp(76), dp(40)))
         controls.addView(makeActionButton("إدراج") {
             val text = voiceTranscript.trim()
-            if (text.isNotEmpty()) currentInputConnection?.commitText(text, 1)
+            if (text.isNotEmpty()) {
+                voiceInsertInProgress = true
+                currentInputConnection?.commitText(text, 1)
+                handler.postDelayed({ voiceInsertInProgress = false }, 500)
+            }
             stopInlineVoice(cancel = true)
             isVoicePanelVisible = false
             setInputView(onCreateInputView())
@@ -100,6 +104,7 @@ import android.widget.TextView
             return
         }
         val connection = currentInputConnection ?: return
+        val service = this
         voiceRecognitionController?.destroy()
         voiceInputConnection = connection
         voiceHasComposingText = false
@@ -131,7 +136,9 @@ import android.widget.TextView
                 voiceStopRequested = false
                 val finalText = results.firstOrNull().orEmpty().trim()
                 if (finalText.isNotEmpty() && currentInputConnection === voiceInputConnection) {
+                    service.voiceInsertInProgress = true
                     voiceInputConnection?.commitText(finalText, 1)
+                    handler.postDelayed({ service.voiceInsertInProgress = false }, 500)
                     showToolbarMessage("تم إدراج النص الصوتي.")
                 } else {
                     if (voiceHasComposingText) voiceInputConnection?.finishComposingText()

@@ -100,14 +100,10 @@ internal object NextWordStore {
             storageState = StorageState.ABSENT
             dataGeneration++
         }
-        executor.execute {
-            runCatching {
-                context.applicationContext
-                    .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .edit().remove(KEY_ENCRYPTED).remove(KEY_LEGACY).commit()
-                keyProvider.deleteKey(KEY_ALIAS)
-            }
-        }
+        val commitOk = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().remove(KEY_ENCRYPTED).remove(KEY_LEGACY).commit()
+        if (commitOk) keyProvider.deleteKey(KEY_ALIAS)
     }
 
     private fun loadCountsLocked(context: Context): Map<String, Int> {
@@ -131,6 +127,12 @@ internal object NextWordStore {
                 return emptyMap()
             }
             val counts = decode(decrypted)
+            if (counts == null) {
+                storageState = StorageState.FAILED
+                cachedCipher = encrypted
+                cachedCounts = null
+                return emptyMap()
+            }
             storageState = StorageState.OK
             cachedCounts = counts
             cachedCipher = encrypted
@@ -141,6 +143,11 @@ internal object NextWordStore {
         val legacy = prefs.getString(KEY_LEGACY, null).orEmpty()
         if (legacy.isNotBlank()) {
             val counts = decode(legacy)
+            if (counts == null) {
+                storageState = StorageState.FAILED
+                cachedCounts = null
+                return emptyMap()
+            }
             val migrated = migrateCountsLocked(context, counts, dataGeneration)
             return if (migrated) {
                 storageState = StorageState.OK
@@ -248,14 +255,26 @@ internal object NextWordStore {
         return String(cipher.doFinal(ciphertext), Charsets.UTF_8)
     }
 
-    private fun decode(raw: String): Map<String, Int> {
+    private fun decode(raw: String): Map<String, Int>? {
         if (raw.isBlank()) return emptyMap()
-        return raw.lineSequence().mapNotNull { line ->
+        val result = LinkedHashMap<String, Int>()
+        val seen = HashSet<String>()
+        for (line in raw.lineSequence()) {
+            if (line.isEmpty()) continue
             val parts = line.split('\t')
-            if (parts.size != 3) return@mapNotNull null
-            val count = parts[2].toIntOrNull() ?: return@mapNotNull null
-            "${parts[0]}\t${parts[1]}" to count
-        }.toMap()
+            if (parts.size != 3) return null
+            val prev = parts[0]
+            val next = parts[1]
+            if (prev.isEmpty() || next.isEmpty() || prev.length > 24 || next.length > 24) return null
+            val count = parts[2].toIntOrNull() ?: return null
+            if (count < 1 || count > 1_000_000) return null
+            val key = "$prev\t$next"
+            if (key in seen) return null
+            seen.add(key)
+            result[key] = count
+        }
+        if (result.size > MAX_PAIRS) return null
+        return result
     }
 
     private fun encode(counts: Map<String, Int>): String =
