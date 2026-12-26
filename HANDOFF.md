@@ -638,3 +638,94 @@ Remaining limitations / open items:
   four-row most-used emoji UI, translation compact area, floating/one-handed
   bounds, Gboard height parity, device verification) remain open/unchanged.
 
+
+TAKEOVER UPDATE — 2026-12-26 (Buffy, batch 12)
+-----------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- Starting HEAD for Batch 12: 8fd0620559051c115b27d46486fa73f8db80856a
+- Batch 12 implementation + tests commit:
+  cf31546c8ae9d0980dce5c0a63bbab82925df0db
+- The Batch 12 documentation commit is a separate commit on top of cf31546c;
+  run `git rev-parse HEAD` for the exact branch tip.
+- Pushed fast-forward to origin/freebuff/mozera-repairs; no force, no amend,
+  no history rewrite.
+- Protected untracked paths preserved untouched: dist/,
+  docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/.
+
+Root cause — clipboard panel height did not match the keyboard:
+- capturedKeyboardHeightPx was a one-shot value: captureKeyboardHeight() and
+  requestKeyboardHeightCapture() both returned early once a height > 0 was
+  stored, so the clipboard panel kept using a stale height after key-height
+  preference, number-row, layout, orientation, window/inset or navigation
+  mode changes.
+- It measured imeWindow.decorView.height (window decor, which can include
+  window insets) instead of the displayed keyboard content view height.
+- When no measurement existed yet, the clipboard panel fell back to
+  WRAP_CONTENT, so its height followed clipboard content instead of the
+  keyboard.
+
+Production changes (cf31546c):
+- New pure policy KeyboardHeightPolicy (JVM-testable): isRecordableMeasurement
+  (positive height only for the displayed docked normal keyboard; panel,
+  floating, one-handed and zero measurements are not recordable),
+  recordKeyboardHeight (every fresh normal-keyboard measurement updates the
+  stored height; non-recordable measurements leave it unchanged),
+  clipboardPanelHeightPx (exact stored keyboard height, clamped only to the
+  real available IME content height; 0 when no measurement exists),
+  clampedPanelHeightPx (follows a real laid-out clamp; never grows past the
+  request) and hasExactPanelHeight. Nothing estimates height from dp and
+  nothing writes the saved key-height preference.
+- LiquidGlassImeService: the displayed docked keyboard content view height is
+  recorded on every layout pass (OnLayoutChangeListener on the returned view)
+  and kept fresh by a session-scoped decor global-layout listener; the
+  one-shot early-return capture is removed. onConfigurationChanged refreshes
+  the current measurement/panel height. While the clipboard panel is open,
+  the same listeners follow available window bounds and real layout clamps
+  without rebuilding the panel. The clipboard root uses the exact pixel
+  height (or available-bound clamp) with zero padding and the clipboard
+  ScrollView fills it with weight 1, so vertical swipes only scroll the
+  clipboard content and never change the outer height. Returning to the
+  keyboard rebuilds the normal keyboard, which re-records the exact same
+  height; panel/floating/one-handed measurements never overwrite it.
+- Clipboard content, interactions, insertion, deletion, retention, preview
+  pipeline, emoji sizing and keyboard layout are unchanged.
+
+Tests added (+10, suite 513 -> 523, 0 failures/errors/skipped):
+- KeyboardHeightPolicyTest (new, 10): panel equals keyboard content height
+  for small/medium/large configurations; panel never exceeds available
+  bounds; available-bounds growth restores exact keyboard height; layout
+  clamp while panel open; height change while panel open; returning to
+  keyboard restores exact previous height; repeated open/close cycles do not
+  accumulate changes; panel/floating/one-handed/zero measurements never
+  overwrite stored height; panel height never depends on clipboard content
+  or scrolling; missing measurement is never estimated.
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: 523 tests, 0 failures,
+  0 errors, 0 skipped
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors,
+  53 warnings
+- assembleDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL
+- APK SHA-256: add5da209c5635ecee7a7e0124248096ec6390c5124de8c3a7a0f778f9b6f0c9
+- NOT VERIFIED ON DEVICE OR EMULATOR: no physical device or emulator; no
+  instrumentation tests run. Real IME window bounds, getWindowVisibleDisplayFrame
+  values/insets, layout-clamp behavior and the visible open/close transition
+  could not be observed here. On-device check needed: open/close the
+  clipboard panel in portrait/landscape and with navigation mode changes,
+  confirm no vertical jump, identical height, scrolling does not resize the
+  outer panel, and the keyboard returns to its exact height.
+
+Remaining limitations:
+- The clipboard panel now matches the docked normal keyboard. Floating mode
+  and one-handed mode keep their existing separate geometry behavior; their
+  redesign is still open.
+- A configuration/density change while the clipboard panel is open follows
+  available window bounds; a new keyboard content height is picked up when
+  the normal keyboard is laid out again (for example after closing the panel
+  or returning from settings).
+- Emoji panel sizing, suggestion bar, translation, toolbar redesign and all
+  earlier open items remain open/unchanged.
+
