@@ -2,11 +2,17 @@ MOZERA MISSION HANDOFF REPORT
 =============================
 
 Current Branch: freebuff/mozera-repairs
-Latest Code Checkpoint SHA: 68b03ccaa5d923e2878aafd79a6fad0600a42b5b
-(Batch 10.1 implementation commit)
-Batch 10.1 Documentation Commit SHA: 20bbf88e8627ea44f86e0824f56b6c0dce6fac56
-Batch 10.2 Starting/Parent SHA: 20bbf88e8627ea44f86e0824f56b6c0dce6fac56
-Actual current branch HEAD: run `git rev-parse HEAD`
+Latest Code Checkpoint SHA: 5de91ea9a756ffc37ef3322ccc69b776a082d561
+(Batch 12 correction implementation commit; Batch 12 implementation commit
+was cf31546c8ae9d0980dce5c0a63bbab82925df0db)
+Latest Documentation Commit SHA: 220de19a46a7f9a93a8292479e4c5fcd5156f38e
+(Batch 12 documentation commit; the Batch 12 correction documentation
+commit is a separate commit directly on top of the correction code commit)
+Actual current branch HEAD: the Batch 12 correction documentation commit
+directly on top of 5de91ea9a756ffc37ef3322ccc69b776a082d561; run
+`git rev-parse HEAD` for the exact SHA
+Historical: Batch 10.1 implementation 68b03ccaa5d923e2878aafd79a6fad0600a42b5b;
+Batch 10.1 documentation / Batch 10.2 parent 20bbf88e8627ea44f86e0824f56b6c0dce6fac56
 Mission Start: December 2026
 
 ---
@@ -728,4 +734,78 @@ Remaining limitations:
   or returning from settings).
 - Emoji panel sizing, suggestion bar, translation, toolbar redesign and all
   earlier open items remain open/unchanged.
+
+
+TAKEOVER UPDATE — 2026-12-26 (Buffy, batch 12 correction)
+-----------------------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- Starting HEAD for the correction: 220de19a46a7f9a93a8292479e4c5fcd5156f38e
+- Batch 12 implementation commit: cf31546c8ae9d0980dce5c0a63bbab82925df0db
+- Batch 12 correction implementation commit:
+  5de91ea9a756ffc37ef3322ccc69b776a082d561
+- Batch 12 correction documentation commit: separate commit directly on top
+  of 5de91ea9; run `git rev-parse HEAD` for the branch tip.
+- Protected untracked paths preserved untouched: dist/,
+  docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/.
+
+Review findings corrected:
+1. The Batch 12 clipboard branch in LiquidGlassImeService still added
+   createClipboardPanel() with WRAP_CONTENT when no exact height existed.
+   That content-sized fallback is now removed completely: no production
+   clipboard path uses WRAP_CONTENT or derives panel height from content.
+2. HANDOFF.md header still named Batch 10.1 as the latest checkpoint; the
+   current checkpoint fields are reconciled while historical entries stay.
+
+Correction implementation (5de91ea9):
+- New pure ClipboardPanelPresentationPolicy: decide(resolvedHeightPx) returns
+  EXACT_PANEL only when an exact height exists, otherwise KEEP_KEYBOARD;
+  shouldScheduleDeferredOpen(...) allows one deferred-open rebuild only when
+  the panel is requested, still deferred, no rebuild is already pending and
+  an exact height exists.
+- LiquidGlassImeService: onCreateInputView computes the requested clipboard
+  height; without a valid measured height it sets clipboardPanelDeferred and
+  renders the normal keyboard as before (top bar, keys, bottom row, normal
+  padding). While deferred, keyboard layout passes record the real keyboard
+  content height; the first valid measurement schedules one coalesced rebuild
+  (scheduleInputViewRebuild), which opens the clipboard panel at exactly that
+  height. The deferred flag clears only when the panel is actually built and
+  is also reset with transient state, so retries cannot loop or duplicate
+  rebuilds. Height listeners, layout clamp reconciliation and suggestion
+  hiding use isClipboardPanelDisplayed() (requested AND not deferred).
+  Clipboard panel widget, clipboard contents, insertion/deletion/pin actions,
+  saved key-height preference and emoji panel behavior are unchanged.
+
+Tests added (+6 in new ClipboardPanelPresentationPolicyTest, suite 523 -> 529,
+0 failures/errors/skipped): missing measurement returns KEEP_KEYBOARD (not
+WRAP_CONTENT) and leaves the panel hidden; valid measurement opens at exact
+height after one rebuild; deferred open stays deferred through zero/invalid
+measurements; repeated layout passes coalesce into a single rebuild and no
+loop after open; temporary panel layout measurements never overwrite the
+keyboard height and closing/returning restores it; exact height is clamped to
+available bounds at open time. Existing KeyboardHeightPolicyTest (10) and all
+prior tests remain unchanged and passing.
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: 529 tests, 0 failures,
+  0 errors, 0 skipped
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors,
+  53 warnings
+- assembleDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL
+- APK SHA-256: e0ba3581bb5e934d99a42ee353ae9a04d18a0873cf01c7f6e4b7f3dfb19c8c6c
+- NOT VERIFIED ON DEVICE OR EMULATOR: no physical device or emulator; no
+  instrumentation tests run. The deferred-open UI transition, real keyboard
+  layout timing and window bounds could not be observed here. On-device
+  check needed: request clipboard immediately after IME start/reopen, confirm
+  the keyboard remains until measured then the panel replaces it at equal
+  height without jump, and all clipboard actions still work.
+
+Remaining limitations:
+- The deferred open waits for a recordable docked normal-keyboard layout. In
+  floating or one-handed mode no recordable measurement is produced, so the
+  clipboard panel stays deferred (keyboard remains visible) instead of
+  opening with an estimated height.
+- All earlier Batch 12 limitations and open items remain open/unchanged.
 
