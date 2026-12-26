@@ -303,6 +303,7 @@ class LiquidGlassImeService : InputMethodService() {
         isTextEditSheetVisible = false
         isShiftActive = false
         isCapsLock = false
+        resetSuggestionGestureState()
         translationInputField = null
         translationStatusView = null
         translationStatusLabel = null
@@ -335,6 +336,16 @@ class LiquidGlassImeService : InputMethodService() {
             !isTranslationPanelVisible && !isTranslationLangSheetVisible &&
             !isVoicePanelVisible && !isQuickSettingsVisible &&
             !isStickerPanelVisible && !isTextEditSheetVisible
+
+    private fun resetSuggestionGestureState() {
+        suggestionScrollInProgress = false
+        suggestionScrollDistancePx = 0
+        suggestionScrollLastX = 0
+        suggestionScrollStartX = 0
+        suggestionScrollStartY = 0
+        suggestionScrollVerticalDistancePx = 0
+        suggestionSuppressNextClick = false
+    }
 
     /** Current available IME window content height in px (system bars excluded), or 0 if unknown. */
     private fun availableImeContentHeightPx(): Int {
@@ -921,26 +932,53 @@ class LiquidGlassImeService : InputMethodService() {
         suggestionStrip = suggestions
         suggestionContainer = suggestionScroll
         // Track horizontal drags so a scroll that ends over a chip cannot be
-        // mistaken for a tap (accidental suggestion selection).
+        // mistaken for a tap (accidental suggestion selection). State is keyed
+        // to the initial down position (displacement, not total travel) and is
+        // reset on every new gesture, cancel, pointer change and rebuild.
+        suggestionTouchSlopPx = android.view.ViewConfiguration.get(this@LiquidGlassImeService).scaledTouchSlop
+        resetSuggestionGestureState()
         suggestionScroll.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    suggestionScrollDistancePx = 0
-                    suggestionScrollLastX = event.x.toInt()
-                    suggestionScrollInProgress = false
+                    resetSuggestionGestureState()
+                    suggestionScrollStartX = event.x.toInt()
+                    suggestionScrollStartY = event.y.toInt()
+                    suggestionScrollLastX = suggestionScrollStartX
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                    resetSuggestionGestureState()
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val x = event.x.toInt()
-                    suggestionScrollDistancePx += kotlin.math.abs(x - suggestionScrollLastX)
+                    val y = event.y.toInt()
+                    val dx = x - suggestionScrollStartX
+                    val dy = y - suggestionScrollStartY
+                    suggestionScrollDistancePx = kotlin.math.abs(dx)
+                    suggestionScrollVerticalDistancePx = kotlin.math.abs(dy)
                     suggestionScrollLastX = x
-                    if (SuggestionTouchPolicy.shouldSuppressClick(suggestionScrollDistancePx)) {
+                    if (SuggestionTouchPolicy.shouldSuppressClick(dx, dy, suggestionTouchSlopPx)) {
                         suggestionScrollInProgress = true
+                        suggestionSuppressNextClick = true
                     }
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (!SuggestionTouchPolicy.shouldSuppressClick(suggestionScrollDistancePx)) {
+                MotionEvent.ACTION_UP -> {
+                    val wasDrag = SuggestionTouchPolicy.shouldSuppressClick(
+                        suggestionScrollDistancePx,
+                        suggestionScrollVerticalDistancePx,
+                        suggestionTouchSlopPx
+                    )
+                    if (wasDrag) {
+                        suggestionScrollInProgress = true
+                        suggestionSuppressNextClick = true
+                    } else {
                         suggestionScrollInProgress = false
+                        suggestionSuppressNextClick = false
+                        suggestionScrollDistancePx = 0
+                        suggestionScrollVerticalDistancePx = 0
                     }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    resetSuggestionGestureState()
                 }
             }
             false
@@ -2037,6 +2075,11 @@ class LiquidGlassImeService : InputMethodService() {
     private var suggestionScrollInProgress = false
     private var suggestionScrollDistancePx = 0
     private var suggestionScrollLastX = 0
+    private var suggestionScrollStartX = 0
+    private var suggestionScrollStartY = 0
+    private var suggestionScrollVerticalDistancePx = 0
+    private var suggestionSuppressNextClick = false
+    private var suggestionTouchSlopPx = android.view.ViewConfiguration.get(this).scaledTouchSlop
     private var lastRenderedStripWidthPx = -1
 
     private fun renderSuggestions(suggestions: List<KeyboardSuggestion>) {
@@ -2112,11 +2155,20 @@ class LiquidGlassImeService : InputMethodService() {
             }
             chip.setOnClickListener {
                 // Suppress accidental selection after a horizontal drag/scroll.
-                if (suggestionScrollInProgress ||
-                    SuggestionTouchPolicy.shouldSuppressClick(suggestionScrollDistancePx)
+                // The touch listener owns the lifecycle; this only consumes the
+                // pending suppression flag and resets accumulators.
+                if (suggestionSuppressNextClick ||
+                    suggestionScrollInProgress ||
+                    SuggestionTouchPolicy.shouldSuppressClick(
+                        suggestionScrollDistancePx,
+                        suggestionScrollVerticalDistancePx,
+                        suggestionTouchSlopPx
+                    )
                 ) {
+                    suggestionSuppressNextClick = false
                     suggestionScrollInProgress = false
                     suggestionScrollDistancePx = 0
+                    suggestionScrollVerticalDistancePx = 0
                     return@setOnClickListener
                 }
                 val selected = suggestions.getOrNull(index) ?: return@setOnClickListener
