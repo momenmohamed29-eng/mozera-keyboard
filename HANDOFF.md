@@ -2,15 +2,14 @@ MOZERA MISSION HANDOFF REPORT
 =============================
 
 Current Branch: freebuff/mozera-repairs
-Latest Code Checkpoint SHA: 5de91ea9a756ffc37ef3322ccc69b776a082d561
-(Batch 12 correction implementation commit; Batch 12 implementation commit
-was cf31546c8ae9d0980dce5c0a63bbab82925df0db)
+Latest Code Checkpoint SHA: 43518d70e51688512074dd2ff92f0002a39533a7
+(Batch 13 implementation commit)
 Latest Documentation Commit SHA: 5af634a52962a1249c757efed14a0ea504677714
-(Batch 12 correction documentation commit; earlier Batch 12 documentation
-commit was 220de19a46a7f9a93a8292479e4c5fcd5156f38e)
-Actual current branch HEAD: the header-reconciliation documentation commit
-directly on top of 5af634a52962a1249c757efed14a0ea504677714; run
-`git rev-parse HEAD` for the exact SHA
+(Batch 12 correction documentation commit; Batch 13 documentation commit is
+a separate commit directly on top of the Batch 13 code commit)
+Actual current branch HEAD: the Batch 13 documentation commit directly on top
+of 43518d70e51688512074dd2ff92f0002a39533a7; run `git rev-parse HEAD`
+for the exact SHA
 Historical: Batch 10.1 implementation 68b03ccaa5d923e2878aafd79a6fad0600a42b5b;
 Batch 10.1 documentation / Batch 10.2 parent 20bbf88e8627ea44f86e0824f56b6c0dce6fac56
 Mission Start: December 2026
@@ -734,6 +733,54 @@ Remaining limitations:
   or returning from settings).
 - Emoji panel sizing, suggestion bar, translation, toolbar redesign and all
   earlier open items remain open/unchanged.
+
+
+TAKEOVER UPDATE — 2026-12-26 (Buffy, batch 13)
+-----------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- Batch 13 starting HEAD: 2f28ac2a39c824a4b258ba62d933931ac4b7349a
+- Batch 13 implementation commit: 43518d70e51688512074dd2ff92f0002a39533a7
+- Batch 13 documentation commit: separate commit directly on top of the code
+  commit; run `git rev-parse HEAD` for the branch tip.
+- Protected untracked paths preserved untouched: dist/,
+  docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/.
+
+Scope (Batch 13 — suggestion bar and auto-spacing):
+- Production change: the suggestion HorizontalScrollView now tracks horizontal
+  movement and suppresses chip clicks after a drag past the tap slop, so a
+  scroll cannot be mistaken for a tap. Normal taps, suggestion selection and
+  the existing auto-spacing commit path are preserved. Added pure
+  `SuggestionTouchPolicy` (with `SuggestionScrollPolicy`,
+  `SuggestionGesturePolicy` and `SuggestionDragPolicy` aliases) and JVM tests.
+- `SuggestionBarLayoutPolicy` (dynamic visible count, fitting count, chip max
+  width, scroll need, in-place update) and `SuggestionCommitPolicy` (trailing
+  space, duplicate prevention, punctuation/empty/whitespace handling) remain
+  the production policies used by the IME; no regression introduced.
+- Clipboard panel height policy, deferred opening, retention/type-aware
+  deletion, image preview color preservation, emoji behavior and keyboard
+  height settings are unchanged.
+
+Tests added (+4 in new SuggestionTouchPolicyTest, suite 529 -> 533,
+0 failures/errors/skipped): tap vs scroll threshold, slop boundary, density
+scaling, alias parity.
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: 533 tests, 0 failures,
+  0 errors, 0 skipped
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors,
+  55 warnings
+- assembleDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL
+- APK SHA-256: fe9ab47fd6e1fdfee767a82e3204561223e6bb8e607d771259661c29139ffad2
+
+NOT VERIFIED ON DEVICE OR EMULATOR: horizontal swipe feel, tap reliability
+after scroll, and real toolbar width/config changes were not observed here.
+Remaining limitations: dynamic chip count is still capped by the 8 created
+slots; wider strips show all 8 and scroll horizontally, but a very wide
+strip does not create additional slots at runtime. Emoji, translation,
+floating/one-handed and unrelated repairs remain untouched/open.
 
 
 TAKEOVER UPDATE — 2026-12-26 (Buffy, batch 12 correction)
