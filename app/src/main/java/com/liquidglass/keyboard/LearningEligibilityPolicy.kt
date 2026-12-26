@@ -44,11 +44,12 @@ internal object LearningEligibilityPolicy : LearningEligibilityPolicyContract {
         origin: LearningOrigin,
         category: LearningCategory
     ): Boolean {
-        // Explicit user actions are always allowed.
-        if (origin == LearningOrigin.MANUAL) return true
-        // Fail-closed: sensitive editors and no-personalized-learning flag block all.
+        // Fail-closed: sensitive editors and no-personalized-learning flag
+        // block all origins, including explicit MANUAL dictionary actions.
         if (sensitiveEditor) return false
         if (noPersonalizedLearning) return false
+        // Explicit user actions are allowed once the editor is safe.
+        if (origin == LearningOrigin.MANUAL) return true
         // Any paste origin is never learned.
         if (origin == LearningOrigin.CLIPBOARD_PASTE ||
             origin == LearningOrigin.SYSTEM_PASTE ||

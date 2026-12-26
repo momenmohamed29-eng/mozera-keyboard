@@ -2304,7 +2304,7 @@ class LiquidGlassImeService : InputMethodService() {
                         if (isClipboardChip) {
                             selected.clipboardKey?.let { markClipboardSuggestionConsumed(it) }
                             updateSmartSuggestions()
-                        } else if (plan.textToCommit.contains(' ')) {
+                        } else if (plan.textToCommit.contains(' ') && KeyboardPrefs.isPersonalLearningEnabled(this@LiquidGlassImeService)) {
                             PhraseStore.recordUsage(plan.textToCommit)
                         }
                     }
@@ -2423,7 +2423,7 @@ class LiquidGlassImeService : InputMethodService() {
                     if (isClipboardChip) clipboardPasteInProgress = false
                     if (!isClipboardChip && operationsOk && plan.textToCommit.isNotEmpty()) {
                         val normalized = KeyboardTextNormalizer.normalize(plan.textToCommit)
-                        if (plan.textToCommit.contains(' ')) PhraseStore.recordUsage(plan.textToCommit)
+                        if (plan.textToCommit.contains(' ') && KeyboardPrefs.isPersonalLearningEnabled(this@LiquidGlassImeService)) PhraseStore.recordUsage(plan.textToCommit)
                         if (normalized.isNotEmpty()) {
                             val lastBefore = before.dropLast(selected.replaceLength.coerceAtMost(before.length))
                                 .trimEnd().substringAfterLast(' ')

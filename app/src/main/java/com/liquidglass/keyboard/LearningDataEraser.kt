@@ -13,10 +13,12 @@ internal object LearningDataEraser {
         val failed = mutableListOf<String>()
 
         // PersonalLexiconStore
-        runCatching { PersonalLexiconStore.clear(ctx) }.onFailure { failed.add("PersonalLexiconStore") }
+        val lexiconOk = runCatching { PersonalLexiconStore.clear(ctx) }.getOrNull() == true
+        if (!lexiconOk) failed.add("PersonalLexiconStore")
 
         // NextWordStore
-        runCatching { NextWordStore.clear(ctx) }.onFailure { failed.add("NextWordStore") }
+        val nextOk = runCatching { NextWordStore.clear(ctx) }.getOrNull() == true
+        if (!nextOk) failed.add("NextWordStore")
 
         // PhraseStore usage
         runCatching { PhraseStore.clearUsage() }.onFailure { failed.add("PhraseStore") }

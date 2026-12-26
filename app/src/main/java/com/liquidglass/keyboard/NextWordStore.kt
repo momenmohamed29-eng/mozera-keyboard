@@ -35,21 +35,27 @@ internal object NextWordStore {
         if (prev.isEmpty() || next.isEmpty() || prev == next) return
         if (prev.length > 24 || next.length > 24) return
         val key = "$prev\t$next"
+        val capturedGeneration = synchronized(lock) { dataGeneration }
         executor.execute {
-            learnBlocking(context.applicationContext, key)
+            learnBlocking(context.applicationContext, key, capturedGeneration)
         }
     }
 
-    private fun learnBlocking(context: Context, pairKey: String) {
+    private fun learnBlocking(context: Context, pairKey: String, capturedGeneration: Int) {
+        // Re-check generation and consent at execution time.
+        if (capturedGeneration != dataGeneration) return
+        if (!KeyboardPrefs.isPersonalLearningEnabled(context)) return
         synchronized(lock) {
+            if (capturedGeneration != dataGeneration) return
+            if (!KeyboardPrefs.isPersonalLearningEnabled(context)) return
             loadCountsLocked(context)
-            if (storageState != StorageState.OK) {
-                if (storageState == StorageState.ABSENT) {
-                    if (!migrateCountsLocked(context, emptyMap(), dataGeneration)) {
+            if (storageState == StorageState.FAILED) return
+            if (storageState == StorageState.ABSENT) {
+                if (!migrateCountsLocked(context, emptyMap(), capturedGeneration)) {
+                    // Only mark failed on genuine persistence failure, not stale/revoked.
+                    if (capturedGeneration == dataGeneration && KeyboardPrefs.isPersonalLearningEnabled(context)) {
                         storageState = StorageState.FAILED
-                        return
                     }
-                } else {
                     return
                 }
             }
@@ -60,10 +66,9 @@ internal object NextWordStore {
                     .take(MAX_PAIRS).associate { it.key to it.value }
             } else counts
 
-            val capturedGeneration = dataGeneration
             val ok = persistCountsLocked(context, trimmed, capturedGeneration)
             if (!ok) {
-                storageState = StorageState.FAILED
+                if (capturedGeneration == dataGeneration) storageState = StorageState.FAILED
                 return
             }
             cachedCounts = trimmed
@@ -92,18 +97,25 @@ internal object NextWordStore {
         return grouped[prev].orEmpty().take(limit.coerceIn(1, 5))
     }
 
-    fun clear(context: Context) {
+    fun clear(context: Context): Boolean {
+        // Invalidate queued writes first so no stale writer can repopulate.
+        invalidatePendingWrites()
+        val ctx = context.applicationContext
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val commitOk = prefs.edit().remove(KEY_ENCRYPTED).remove(KEY_LEGACY).commit()
+        val readBack = prefs.getString(KEY_ENCRYPTED, null)
+        val legacyBack = prefs.getString(KEY_LEGACY, null)
+        val dataRemoved = commitOk && readBack == null && legacyBack == null
+        if (dataRemoved) {
+            try { keyProvider.deleteKey(KEY_ALIAS) } catch (t: Throwable) { /* keep ciphertext already gone */ }
+        }
         synchronized(lock) {
             cachedCounts = emptyMap()
             cachedGrouped = emptyMap()
             cachedCipher = null
             storageState = StorageState.ABSENT
-            dataGeneration++
         }
-        val commitOk = context.applicationContext
-            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().remove(KEY_ENCRYPTED).remove(KEY_LEGACY).commit()
-        if (commitOk) keyProvider.deleteKey(KEY_ALIAS)
+        return dataRemoved
     }
 
     private fun loadCountsLocked(context: Context): Map<String, Int> {
@@ -111,7 +123,7 @@ internal object NextWordStore {
         val encrypted = prefs.getString(KEY_ENCRYPTED, null)
         if (!encrypted.isNullOrBlank()) {
             if (encrypted == cachedCipher && cachedCounts != null) return cachedCounts!!
-            val key = keyProvider.getKey(KEY_ALIAS, allowCreate = false, hasCiphertext = true)
+            val key = try { keyProvider.getKey(KEY_ALIAS, allowCreate = false, hasCiphertext = true) } catch (t: Throwable) { null }
             if (key == null) {
                 storageState = StorageState.FAILED
                 cachedCipher = encrypted
@@ -156,7 +168,9 @@ internal object NextWordStore {
                 cachedGrouped = null
                 counts
             } else {
-                storageState = StorageState.FAILED
+                if (KeyboardPrefs.isPersonalLearningEnabled(context)) {
+                    storageState = StorageState.FAILED
+                }
                 cachedCounts = counts
                 counts
             }
@@ -171,7 +185,7 @@ internal object NextWordStore {
     private fun migrateCountsLocked(context: Context, counts: Map<String, Int>, generation: Int): Boolean {
         if (generation != dataGeneration) return false
         if (!KeyboardPrefs.isPersonalLearningEnabled(context)) return false
-        val key = keyProvider.getKey(KEY_ALIAS, allowCreate = true, hasCiphertext = false) ?: return false
+        val key = try { keyProvider.getKey(KEY_ALIAS, allowCreate = true, hasCiphertext = false) } catch (t: Throwable) { null } ?: return false
         val plain = encode(counts)
         val encrypted = try {
             encrypt(plain, key)
@@ -199,7 +213,7 @@ internal object NextWordStore {
         if (!KeyboardPrefs.isPersonalLearningEnabled(context)) return false
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val hasCipher = cachedCipher != null || prefs.contains(KEY_ENCRYPTED)
-        val key = keyProvider.getKey(KEY_ALIAS, allowCreate = !hasCipher, hasCiphertext = hasCipher)
+        val key = try { keyProvider.getKey(KEY_ALIAS, allowCreate = !hasCipher, hasCiphertext = hasCipher) } catch (t: Throwable) { null }
             ?: run {
                 storageState = StorageState.FAILED
                 return false

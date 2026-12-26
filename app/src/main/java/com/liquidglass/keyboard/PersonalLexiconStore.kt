@@ -45,10 +45,15 @@ internal object PersonalLexiconStore {
 
     private fun storeEntry(context: Context, key: String, kind: PersonalEntryKind) {
         val ctx = context.applicationContext
+        val capturedGeneration = dataGeneration
+        if (capturedGeneration != dataGeneration) return
+        if (!KeyboardPrefs.isPersonalLearningEnabled(ctx)) return
         val previousEntries: Map<String, PersonalEntry>
         val previousCipher: String?
         val snapshot: MutableMap<String, PersonalEntry>
         synchronized(lock) {
+            if (capturedGeneration != dataGeneration) return
+            if (!KeyboardPrefs.isPersonalLearningEnabled(ctx)) return
             val entries = loadLocked(ctx)
             if (storageState == StorageState.FAILED) return
             previousEntries = LinkedHashMap(cachedEntries ?: entries)
@@ -66,7 +71,6 @@ internal object PersonalLexiconStore {
             cachedEntries = trimmed
             snapshot = LinkedHashMap(trimmed)
         }
-        val capturedGeneration = dataGeneration
         persistExecutor.execute {
             if (capturedGeneration != dataGeneration) return@execute
             val ok = persistLocked(ctx, snapshot, capturedGeneration)
@@ -164,10 +168,12 @@ internal object PersonalLexiconStore {
         val word = value.trim().replace(Regex("\\s+"), " ")
         if (PersonalLexiconPolicy.classifyManualEntry(word) != PersonalEntryKind.WORD) return false
         val ctx = context.applicationContext
+        val capturedGeneration = dataGeneration
         val previousEntries: Map<String, PersonalEntry>
         val previousCipher: String?
         val snapshot: Map<String, PersonalEntry>
         synchronized(lock) {
+            if (capturedGeneration != dataGeneration) return false
             val entries = loadLocked(ctx)
             if (storageState == StorageState.FAILED) return false
             previousEntries = LinkedHashMap(cachedEntries ?: entries)
@@ -177,7 +183,6 @@ internal object PersonalLexiconStore {
             cachedEntries = mutable
             snapshot = LinkedHashMap(mutable)
         }
-        val capturedGeneration = dataGeneration
         persistExecutor.execute {
             if (capturedGeneration != dataGeneration) return@execute
             val ok = persistLocked(ctx, snapshot, capturedGeneration)
@@ -199,10 +204,12 @@ internal object PersonalLexiconStore {
 
     fun remove(context: Context, value: String) {
         val ctx = context.applicationContext
+        val capturedGeneration = dataGeneration
         val previousEntries: Map<String, PersonalEntry>
         val previousCipher: String?
         val snapshot: Map<String, PersonalEntry>
         synchronized(lock) {
+            if (capturedGeneration != dataGeneration) return
             val entries = loadLocked(ctx)
             if (storageState == StorageState.FAILED) return
             previousEntries = LinkedHashMap(cachedEntries ?: entries)
@@ -212,7 +219,6 @@ internal object PersonalLexiconStore {
             cachedEntries = mutable
             snapshot = LinkedHashMap(mutable)
         }
-        val capturedGeneration = dataGeneration
         persistExecutor.execute {
             if (capturedGeneration != dataGeneration) return@execute
             val ok = persistLocked(ctx, snapshot, capturedGeneration)
@@ -226,25 +232,32 @@ internal object PersonalLexiconStore {
         }
     }
 
-    fun clear(context: Context) {
+    fun clear(context: Context): Boolean {
+        invalidatePendingWrites()
+        val ctx = context.applicationContext
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val commitOk = prefs.edit().remove(KEY_DATA).commit()
+        val readBack = prefs.getString(KEY_DATA, null)
+        val dataRemoved = commitOk && readBack == null
+        if (dataRemoved) {
+            try { keyProvider.deleteKey(KEY_ALIAS) } catch (t: Throwable) { }
+        }
         synchronized(lock) {
             cachedEntries = mutableMapOf()
             cachedCipher = null
             storageState = StorageState.ABSENT
-            dataGeneration++
         }
-        val commitOk = context.applicationContext
-            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().remove(KEY_DATA).commit()
-        if (commitOk) keyProvider.deleteKey(KEY_ALIAS)
+        return dataRemoved
     }
 
     fun clearPersonalData(context: Context) {
         val ctx = context.applicationContext
+        val capturedGeneration = dataGeneration
         val previousEntries: Map<String, PersonalEntry>
         val previousCipher: String?
         val snapshot: Map<String, PersonalEntry>
         synchronized(lock) {
+            if (capturedGeneration != dataGeneration) return
             val entries = loadLocked(ctx)
             if (storageState == StorageState.FAILED) return
             previousEntries = LinkedHashMap(cachedEntries ?: entries)
@@ -253,7 +266,6 @@ internal object PersonalLexiconStore {
             cachedEntries = retained
             snapshot = LinkedHashMap(retained)
         }
-        val capturedGeneration = dataGeneration
         persistExecutor.execute {
             if (capturedGeneration != dataGeneration) return@execute
             val ok = persistLocked(ctx, snapshot, capturedGeneration)
@@ -277,7 +289,7 @@ internal object PersonalLexiconStore {
             return cachedEntries!!
         }
         if (encrypted == cachedCipher && cachedEntries != null) return cachedEntries!!
-        val key = keyProvider.getKey(KEY_ALIAS, allowCreate = false, hasCiphertext = true)
+        val key = try { keyProvider.getKey(KEY_ALIAS, allowCreate = false, hasCiphertext = true) } catch (t: Throwable) { null }
         if (key == null) {
             storageState = StorageState.FAILED
             cachedCipher = encrypted
@@ -331,7 +343,7 @@ internal object PersonalLexiconStore {
         if (!KeyboardPrefs.isPersonalLearningEnabled(context)) return false
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val hasCipher = cachedCipher != null || prefs.contains(KEY_DATA)
-        val key = keyProvider.getKey(KEY_ALIAS, allowCreate = !hasCipher, hasCiphertext = hasCipher)
+        val key = try { keyProvider.getKey(KEY_ALIAS, allowCreate = !hasCipher, hasCiphertext = hasCipher) } catch (t: Throwable) { null }
             ?: run {
                 storageState = StorageState.FAILED
                 return false
