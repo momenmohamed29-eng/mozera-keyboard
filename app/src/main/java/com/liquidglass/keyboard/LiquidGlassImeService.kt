@@ -2132,6 +2132,7 @@ class LiquidGlassImeService : InputMethodService() {
         if (suggestions.isEmpty()) {
             // Hiding the strip terminates any in-flight gesture so stale state
             // cannot survive a rebuild/hide.
+            pendingSuggestions = null
             if (suggestionGestureActive) {
                 resetSuggestionGestureState()
             }
