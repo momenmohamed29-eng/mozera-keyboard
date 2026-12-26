@@ -1115,3 +1115,18 @@ Verification:
 
 NOT VERIFIED ON DEVICE OR EMULATOR: Android Keystore runtime, migration on real
 device, main-thread latency measurement, instrumentation tests (none configured).
+
+TAKEOVER UPDATE — 2026-12-26 (Buffy, maintenance audit / ISSUE-035–039 repair)
+-------------------------------------------------------------------------------
+- Branch: freebuff/mozera-repairs
+- Starting HEAD: 4cdfc9f13174dd46fb8415080bd6b231b7d72087
+- Code changes: LearningDataEraser, LearningEligibilityPolicy, LiquidGlassImeService, NextWordStore, PersonalLexiconStore, LearningEligibilityPolicyTest.
+- ISSUE-035: store clear() now returns Boolean with read-back verification; ciphertext deleted before key; LearningDataEraser aggregates truthful results.
+- ISSUE-036: generation captured at enqueue boundary in NextWordStore.learn and PersonalLexiconStore mutations; consent re-checked before mutation; erase invalidates queued writes.
+- ISSUE-037: Keystore provider acquisition wrapped at store boundaries; fail closed, ciphertext preserved.
+- ISSUE-038: PhraseStore.recordUsage gated behind personal learning toggle at both call sites.
+- ISSUE-039: paste origins tracked for clipboard chip, system/toolbar paste, voice insertion; physical-keyboard paste not visible to IME (documented limitation).
+- Additional: MANUAL origin now fails closed on sensitive/no-personalized editors; VOICE origin boundary-gated.
+- Verification: compileDebugKotlin BUILD SUCCESSFUL; testDebugUnitTest 550 tests, 0 failures, 0 errors, 0 skipped; lintDebug 0 errors, 55 warnings; assembleDebug BUILD SUCCESSFUL.
+- APK SHA-256: a5e190933b438342682abcb68637dc47bf32d883f03dece839fcfd7252f13905
+- Device/emulator verification: NOT RUN.

@@ -485,3 +485,40 @@ Code commit: e8375ec23e3a3623b52835895629c5efce03dafe (docs commit follows)
 - Verification: 546 tests, 0 failures; lint 0 errors, 55 warnings; assemble OK.
 - APK SHA-256: 538ad78de076f01b3f67c2af65a406409df26baf68fff20c3469c44a227f9584
 - NOT VERIFIED ON DEVICE/EMULATOR.
+
+### 2026-12-26 — Maintenance audit and ISSUE-035–039 repair (Buffy)
+
+Branch: freebuff/mozera-repairs. Starting HEAD 4cdfc9f13174dd46fb8415080bd6b231b7d72087.
+
+ISSUE-035 (erase-all false success):
+- NextWordStore.clear() and PersonalLexiconStore.clear() now return Boolean.
+- Both delete ciphertext before key, verify read-back, and return false on failure.
+- LearningDataEraser aggregates truthful success/failure.
+
+ISSUE-036 (queued learning repopulation):
+- NextWordStore.learn() captures dataGeneration at enqueue boundary.
+- learnBlocking re-checks generation and consent before mutation.
+- storeEntry/addWord/remove/clearPersonalData in PersonalLexiconStore capture generation and guard synchronized mutations.
+- Erase invalidates queued writes before disk work.
+
+ISSUE-037 (Keystore provider exceptions):
+- keyProvider.getKey/deleteKey calls wrapped at store boundaries; fail closed, ciphertext preserved.
+
+ISSUE-038 (PhraseStore adaptive usage gate):
+- PhraseStore.recordUsage gated behind KeyboardPrefs.isPersonalLearningEnabled at both call sites.
+- Session-only usage map remains; clearUsage already in erase-all.
+
+ISSUE-039 (paste origin completeness):
+- System paste (toolbar) and voice insertion tracked; clipboard chip tracked. Host context-menu paste routed through systemPasteInProgress. Physical-keyboard paste is app-level and not visible to IME (documented limitation).
+
+Additional learning-policy review:
+- LearningEligibilityPolicy.MANUAL now fails closed on sensitive editors and IME_FLAG_NO_PERSONALIZED_LEARNING.
+- VOICE origin allowed only when master learning enabled and editor safe; partial composing text does not trigger learning (boundary-gated).
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: 550 tests, 0 failures, 0 errors, 0 skipped
+- lintDebug -PmozeraOfflineDictionaries=true: 0 errors, 55 warnings
+- assembleDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL
+- APK SHA-256: a5e190933b438342682abcb68637dc47bf32d883f03dece839fcfd7252f13905
+- Device/emulator verification: NOT RUN.
