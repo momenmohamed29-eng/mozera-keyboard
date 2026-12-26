@@ -105,10 +105,17 @@ class LiquidGlassImeService : InputMethodService() {
      * resizing the IME window. Zero until the first successful measurement.
      */
     @Volatile internal var capturedKeyboardHeightPx = 0
+    /** Root view of the currently displayed clipboard panel (height sync only). */
+    private var clipboardPanelRootRef: java.lang.ref.WeakReference<View>? = null
+    /** Exact height in px currently applied to the clipboard panel root (0 when hidden). */
+    @Volatile private var clipboardPanelAppliedHeightPx = 0
+    /** Last available IME content height seen while the clipboard panel was open. */
+    private var clipboardPanelLastAvailableHeightPx = 0
     // DEBUG-only: global layout observation state (no production effect).
     @Volatile private var heightDebugGlobalLayoutRegistered = false
     @Volatile private var heightDebugLastLoggedHeight = -1
-    @Volatile private var keyboardHeightCaptureListenerRegistered = false
+    private var keyboardHeightCaptureListenerRegistered = false
+    private var keyboardHeightGlobalLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
 
     private val layoutChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -258,6 +265,7 @@ class LiquidGlassImeService : InputMethodService() {
         resetTransientInputState()
         // No background monitoring or delayed retries while the keyboard is closed.
         isImeSessionActive = false
+        removeKeyboardHeightCaptureListener()
         handler.removeCallbacks(screenshotRetryShort)
         handler.removeCallbacks(screenshotRetryLong)
         screenshotObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
@@ -313,86 +321,143 @@ class LiquidGlassImeService : InputMethodService() {
         return hadOpenUi
     }
 
+    /** True when the docked normal keyboard content (not a panel) is displayed. */
+    private fun isNormalKeyboardContentDisplayed(): Boolean =
+        !isClipboardPanelVisible && !isEmojiPanelVisible &&
+            !isTranslationPanelVisible && !isTranslationLangSheetVisible &&
+            !isVoicePanelVisible && !isQuickSettingsVisible &&
+            !isStickerPanelVisible && !isTextEditSheetVisible
+
+    /** Current available IME window content height in px (system bars excluded), or 0 if unknown. */
+    private fun availableImeContentHeightPx(): Int {
+        val imeWindow = getWindow()?.window ?: return 0
+        val frame = android.graphics.Rect()
+        val ok = try {
+            imeWindow.decorView.getWindowVisibleDisplayFrame(frame)
+            true
+        } catch (t: Throwable) {
+            false
+        }
+        return if (ok && frame.height() > 0) frame.height() else 0
+    }
+
     /**
-     * Captures the keyboard's actual available height (in pixels) from the
-     * IME window's decor view. Called once after the first layout pass so
-     * the clipboard panel and emoji panel can reuse the same geometry
-     * without resizing the IME window.
+     * Records the measured content-height of the displayed view as the
+     * keyboard height source of truth, but only while the docked normal
+     * keyboard is shown. Clipboard/other panel, floating and one-handed
+     * measurements never overwrite it, and the saved key-height preference is
+     * never written here.
      */
-    private fun captureKeyboardHeight() {
+    private fun recordMeasuredKeyboardHeight() {
+        val displayed = inputRootRef?.get()
+        // Measure the displayed keyboard content view itself (not window decor,
+        // which may include window insets), falling back to the decor only when
+        // no content view reference exists yet.
+        val measured = when {
+            displayed != null -> displayed.height
+            else -> getWindow()?.window?.decorView?.height ?: 0
+        }
+        val recordable = KeyboardHeightPolicy.isRecordableMeasurement(
+            heightPx = measured,
+            normalKeyboardVisible = isNormalKeyboardContentDisplayed(),
+            floating = KeyboardPrefs.isFloatingMode(this),
+            oneHandActive = KeyboardPrefs.getOneHandMode(this) != OneHandModePolicy.OFF
+        )
+        val next = KeyboardHeightPolicy.recordKeyboardHeight(
+            capturedKeyboardHeightPx,
+            measured,
+            recordable
+        )
         if (HeightDebug.enabled()) {
-            val imeWindow = getWindow()?.window
-            val root = inputRootRef?.get()
             HeightDebug.log(
-                "capture.execute (guard=${capturedKeyboardHeightPx > 0})",
+                "capture.execute measured=$measured recordable=$recordable next=$next",
                 this,
-                HeightDebug.windowSnapshot(this, imeWindow, root)
+                HeightDebug.windowSnapshot(this, getWindow()?.window, displayed)
             )
         }
-        if (capturedKeyboardHeightPx > 0) {
-            if (HeightDebug.enabled()) HeightDebug.log("capture.skipped (already captured)", this)
-            return
-        }
-        // Never capture a panel/floating/one-handed geometry as the stable
-        // full keyboard height. Panels replace content inside the captured
-        // area, and floating/one-handed modes intentionally use a different
-        // window size.
-        if (KeyboardPrefs.isFloatingMode(this) ||
-            KeyboardPrefs.getOneHandMode(this) != OneHandModePolicy.OFF ||
-            isClipboardPanelVisible || isEmojiPanelVisible ||
-            isTranslationPanelVisible || isTranslationLangSheetVisible ||
-            isVoicePanelVisible || isQuickSettingsVisible ||
-            isStickerPanelVisible || isTextEditSheetVisible
-        ) {
-            if (HeightDebug.enabled()) HeightDebug.log("capture.skipped (state guard)", this)
-            return
-        }
-        val imeWindow = getWindow()?.window ?: return
-        val measured = imeWindow.decorView.height
-        if (HeightDebug.enabled()) {
-            HeightDebug.log(
-                "capture.measured decorView.height=$measured root.height=${inputRootRef?.get()?.height ?: -1} attached=${inputRootRef?.get()?.isAttachedToWindow ?: false}",
-                this
-            )
-        }
-        if (measured > 0) {
-            capturedKeyboardHeightPx = measured
-            if (HeightDebug.enabled()) HeightDebug.log("capture.stored value=$measured", this)
-        } else {
-            if (HeightDebug.enabled()) HeightDebug.log("capture.not-stored (measured<=0)", this)
+        if (next != capturedKeyboardHeightPx) capturedKeyboardHeightPx = next
+    }
+
+    /**
+     * Reconciles the live clipboard panel height after a layout pass: if the
+     * system laid the panel out shorter than requested, follow the real
+     * clamped content height exactly.
+     */
+    private fun onClipboardPanelLayoutChanged(root: View) {
+        if (!isClipboardPanelVisible) return
+        val laidOut = root.height
+        if (laidOut <= 0) return
+        val requested = clipboardPanelAppliedHeightPx
+        if (requested <= 0) return
+        val clamped = KeyboardHeightPolicy.clampedPanelHeightPx(requested, laidOut)
+        if (clamped != requested) {
+            clipboardPanelAppliedHeightPx = clamped
+            clipboardPanelLastAvailableHeightPx = availableImeContentHeightPx()
+            val lp = root.layoutParams
+            lp.height = clamped
+            root.layoutParams = lp
         }
     }
 
     /**
-     * Request a keyboard-height capture, retrying on the next layout pass when
-     * the decor view is not yet measured. This avoids relying solely on
-     * handler.post, which can fire before the first layout completes and leave
-     * capturedKeyboardHeightPx at 0 (which then makes panels fall back to
-     * WRAP_CONTENT geometry).
+     * Re-evaluates the clipboard panel height when the available window bounds
+     * change (orientation, insets, navigation mode, window resize) while the
+     * panel is open, without rebuilding the panel.
+     */
+    private fun refreshClipboardPanelHeight() {
+        if (!isClipboardPanelVisible) return
+        val available = availableImeContentHeightPx()
+        if (available <= 0 || available == clipboardPanelLastAvailableHeightPx) return
+        clipboardPanelLastAvailableHeightPx = available
+        val target = KeyboardHeightPolicy.clipboardPanelHeightPx(
+            capturedKeyboardHeightPx,
+            available
+        )
+        if (target <= 0 || target == clipboardPanelAppliedHeightPx) return
+        val root = clipboardPanelRootRef?.get() ?: return
+        clipboardPanelAppliedHeightPx = target
+        val lp = root.layoutParams
+        lp.height = target
+        root.layoutParams = lp
+    }
+
+    /**
+     * Starts tracking keyboard height and keeps it fresh on every layout pass
+     * (no one-shot stale capture). While the clipboard panel is open the same
+     * listener follows available window-bound changes instead.
      */
     private fun requestKeyboardHeightCapture() {
-        if (capturedKeyboardHeightPx > 0) return
-        captureKeyboardHeight()
-        if (capturedKeyboardHeightPx > 0) return
+        recordMeasuredKeyboardHeight()
         if (keyboardHeightCaptureListenerRegistered) return
         val dv = window?.window?.decorView ?: return
-        keyboardHeightCaptureListenerRegistered = true
-        dv.viewTreeObserver.addOnGlobalLayoutListener(
-            object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
-                override fun onGlobalLayout() {
-                    if (capturedKeyboardHeightPx > 0) {
-                        dv.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                        keyboardHeightCaptureListenerRegistered = false
-                        return
-                    }
-                    captureKeyboardHeight()
-                    if (capturedKeyboardHeightPx > 0) {
-                        dv.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                        keyboardHeightCaptureListenerRegistered = false
-                    }
-                }
+        val listener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                if (!isImeSessionActive) return
+                if (isClipboardPanelVisible) refreshClipboardPanelHeight()
+                else recordMeasuredKeyboardHeight()
             }
-        )
+        }
+        keyboardHeightCaptureListenerRegistered = true
+        keyboardHeightGlobalLayoutListener = listener
+        runCatching { dv.viewTreeObserver.addOnGlobalLayoutListener(listener) }
+    }
+
+    private fun removeKeyboardHeightCaptureListener() {
+        if (!keyboardHeightCaptureListenerRegistered) return
+        keyboardHeightCaptureListenerRegistered = false
+        val listener = keyboardHeightGlobalLayoutListener ?: return
+        keyboardHeightGlobalLayoutListener = null
+        val dv = window?.window?.decorView ?: return
+        runCatching { dv.viewTreeObserver.removeOnGlobalLayoutListener(listener) }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        handler.post {
+            if (!isImeSessionActive) return@post
+            if (isClipboardPanelVisible) refreshClipboardPanelHeight()
+            else recordMeasuredKeyboardHeight()
+        }
     }
 
     /** Schedule a single, coalesced full-view rebuild. Returns true if a
@@ -680,24 +745,36 @@ class LiquidGlassImeService : InputMethodService() {
         applyFloatingWindow()
         val keyHeightDp = KeyboardPrefs.getKeyHeightDp(this)
 
-        // When a panel (clipboard or emoji) replaces the keyboard, lock the
-        // root's height to the captured keyboard height so the IME window
-        // does not resize with the panel's content. Padding is cleared so the
-        // panel fills the entire captured area (it carries its own padding).
-        // Before the first measurement (captured == 0) keep WRAP_CONTENT and
-        // the normal padding so the panel falls back to its original behaviour.
-        val panelVisible = isClipboardPanelVisible || isEmojiPanelVisible
+        // Clipboard panel height: exact measured height of the docked normal
+        // keyboard, clamped only to the real available IME content bounds.
+        // Never estimated from dp and never derived from panel content.
+        // Emoji keeps using the stored keyboard height as before.
+        val clipboardPanelHeightPx = if (isClipboardPanelVisible) {
+            KeyboardHeightPolicy.clipboardPanelHeightPx(
+                capturedKeyboardHeightPx,
+                availableImeContentHeightPx()
+            )
+        } else 0
+        clipboardPanelAppliedHeightPx = clipboardPanelHeightPx
+        clipboardPanelLastAvailableHeightPx = if (isClipboardPanelVisible) {
+            availableImeContentHeightPx()
+        } else 0
+        val fixedHeightPx = when {
+            isClipboardPanelVisible -> clipboardPanelHeightPx
+            isEmojiPanelVisible && capturedKeyboardHeightPx > 0 -> capturedKeyboardHeightPx
+            else -> 0
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                if (panelVisible && capturedKeyboardHeightPx > 0) {
-                    capturedKeyboardHeightPx
+                if (fixedHeightPx > 0) {
+                    fixedHeightPx
                 } else {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 }
             )
-            if (panelVisible && capturedKeyboardHeightPx > 0) {
+            if (fixedHeightPx > 0) {
                 setPadding(0, 0, 0, 0)
             } else {
                 setPadding(dp(6), dp(6), dp(6), dp(8))
@@ -865,7 +942,7 @@ class LiquidGlassImeService : InputMethodService() {
             // (see above) and weight=1f makes the panel fill it without
             // resizing the IME window. Before the first measurement fall back
             // to WRAP_CONTENT so the panel still shows.
-            if (capturedKeyboardHeightPx > 0) {
+            if (KeyboardHeightPolicy.hasExactPanelHeight(clipboardPanelHeightPx)) {
                 root.addView(
                     createClipboardPanel(),
                     LinearLayout.LayoutParams(
@@ -1357,6 +1434,17 @@ class LiquidGlassImeService : InputMethodService() {
      */
     private fun bindHonorGlass(v: View): View {
         inputRootRef = java.lang.ref.WeakReference(v)
+        clipboardPanelRootRef = if (isClipboardPanelVisible) java.lang.ref.WeakReference(v) else null
+        // Keep the keyboard height fresh on every layout pass of the displayed
+        // content; the clipboard panel follows real window clamps instead.
+        v.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val widthChanged = (right - left) != (oldRight - oldLeft)
+            val heightChanged = (bottom - top) != (oldBottom - oldTop)
+            if (widthChanged || heightChanged) {
+                if (isClipboardPanelVisible) onClipboardPanelLayoutChanged(v)
+                else recordMeasuredKeyboardHeight()
+            }
+        }
         HonorGlassBridge.applyWindowMaterial(v, 18f)
         HonorGlassBridge.onKeyboardRebuilt(v)
         return v
