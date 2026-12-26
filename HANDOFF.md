@@ -5,11 +5,11 @@ Current Branch: freebuff/mozera-repairs
 Latest Code Checkpoint SHA: 5de91ea9a756ffc37ef3322ccc69b776a082d561
 (Batch 12 correction implementation commit; Batch 12 implementation commit
 was cf31546c8ae9d0980dce5c0a63bbab82925df0db)
-Latest Documentation Commit SHA: 220de19a46a7f9a93a8292479e4c5fcd5156f38e
-(Batch 12 documentation commit; the Batch 12 correction documentation
-commit is a separate commit directly on top of the correction code commit)
-Actual current branch HEAD: the Batch 12 correction documentation commit
-directly on top of 5de91ea9a756ffc37ef3322ccc69b776a082d561; run
+Latest Documentation Commit SHA: 5af634a52962a1249c757efed14a0ea504677714
+(Batch 12 correction documentation commit; earlier Batch 12 documentation
+commit was 220de19a46a7f9a93a8292479e4c5fcd5156f38e)
+Actual current branch HEAD: the header-reconciliation documentation commit
+directly on top of 5af634a52962a1249c757efed14a0ea504677714; run
 `git rev-parse HEAD` for the exact SHA
 Historical: Batch 10.1 implementation 68b03ccaa5d923e2878aafd79a6fad0600a42b5b;
 Batch 10.1 documentation / Batch 10.2 parent 20bbf88e8627ea44f86e0824f56b6c0dce6fac56
