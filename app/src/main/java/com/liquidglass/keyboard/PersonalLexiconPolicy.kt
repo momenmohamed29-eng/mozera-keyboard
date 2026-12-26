@@ -75,7 +75,7 @@ internal object PersonalLexiconPolicy {
     fun isMultiWord(value: String): Boolean = value.trim().contains(' ')
 
     fun shouldSuggest(entry: PersonalEntry): Boolean =
-        entry.kind != PersonalEntryKind.WORD || entry.count >= 2
+        entry.kind != PersonalEntryKind.WORD || entry.count >= 1
 
     fun matchesPrefix(entry: PersonalEntry, prefix: String): Boolean {
         val normalizedEntry = KeyboardTextNormalizer.normalize(entry.value)

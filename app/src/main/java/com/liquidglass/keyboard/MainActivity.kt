@@ -433,7 +433,7 @@ class MainActivity : AppCompatActivity() {
         privacy.addView(settingSwitch("حفظ الإيميلات وأرقام الهاتف في القاموس الشخصي", KeyboardPrefs.isPersonalDataLearningEnabled(this)) {
             KeyboardPrefs.setPersonalDataLearningEnabled(this, it)
         })
-        privacy.addView(infoRow("تشفير القاموس الشخصي", "الكلمات والإيميلات وأرقام الهاتف التي تسمح بحفظها تُخزّن مشفّرة على هذا الجهاز فقط، ولا تتم مزامنتها أو إرسالها. إيقاف حفظ البيانات الشخصية يمسح الإيميلات والأرقام المحفوظة."))
+        privacy.addView(infoRow("تشفير القاموس الشخصي", "الكلمات والإيميلات وأرقام الهاتف التي تسمح بحفظها تُخزّن مشفّرة على هذا الجهاز فقط، ولا تتم مزامنتها أو إرسالها. إيقاف حفظ البيانات الشخصية يوقف التعلّم؛ البيانات المحفوظة تبقى حتى مسحها صراحة."))
         privacy.addView(actionButton("مسح كل ما تعلّمه MOZERA", "⌫") {
             AlertDialog.Builder(this)
                 .setTitle("مسح القاموس الشخصي")

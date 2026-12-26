@@ -212,6 +212,10 @@ object KeyboardPrefs {
 
     fun setPersonalLearningEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_PERSONAL_LEARNING, enabled).apply()
+        if (!enabled) {
+            PersonalLexiconStore.invalidatePendingWrites()
+            NextWordStore.invalidatePendingWrites()
+        }
     }
 
     /** Email addresses and phone numbers require a separate explicit opt-in. */
@@ -224,7 +228,10 @@ object KeyboardPrefs {
 
     fun setPersonalDataLearningEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_PERSONAL_DATA_LEARNING, enabled).apply()
-        if (!enabled) PersonalLexiconStore.clearPersonalData(context)
+        if (!enabled) {
+            PersonalLexiconStore.invalidatePendingWrites()
+            NextWordStore.invalidatePendingWrites()
+        }
     }
 
     fun isSmartClipboardEnabled(context: Context): Boolean =

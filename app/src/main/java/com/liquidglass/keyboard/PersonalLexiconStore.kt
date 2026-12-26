@@ -1,32 +1,35 @@
 package com.liquidglass.keyboard
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.nio.charset.StandardCharsets
-import java.security.KeyStore
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/**
- * Encrypted, device-local personal vocabulary. It never syncs or uploads.
- * Ordinary words are learned after repeated use; email addresses and phone
- * numbers are stored only when the user explicitly enables personal-data learning.
- */
 internal object PersonalLexiconStore {
     private const val PREFS = "mozera_personal_lexicon"
     private const val KEY_DATA = "encrypted_entries_v1"
     private const val KEY_ALIAS = "MOZERA_PERSONAL_LEXICON_V1"
     private const val MAX_ENTRIES = 500
+
     private val lock = Any()
-    @Volatile private var cached: MutableMap<String, PersonalEntry>? = null
+    @Volatile private var storageState: StorageState = StorageState.ABSENT
+    @Volatile private var cachedEntries: MutableMap<String, PersonalEntry>? = null
+    @Volatile private var cachedCipher: String? = null
+    @Volatile private var dataGeneration = 0
+    internal var keyProvider: LocalKeyProvider = defaultKeyProvider
+
     // Keystore AES + prefs write on every completed word stalled space/enter
     // on the IME main thread — learn in memory, persist in the background.
-    private val persistExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+    private val persistExecutor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "MOZERA-Lexicon-Persist").apply { isDaemon = true }
+    }
+
+    fun invalidatePendingWrites() {
+        synchronized(lock) { dataGeneration++ }
     }
 
     fun learnCompletedToken(context: Context, token: String, allowPersonalData: Boolean, allowWords: Boolean = true) {
@@ -34,11 +37,6 @@ internal object PersonalLexiconStore {
         storeEntry(context, token.trim(), kind)
     }
 
-    /**
-     * Learns a trailing multi-word name/expression (e.g. «محمد عبد الرحيم»).
-     * Stored encrypted on-device like every other personal entry; suggested
-     * only after it has been typed twice.
-     */
     fun learnCompletedPhrase(context: Context, phrase: String, allowWords: Boolean = true) {
         if (!allowWords) return
         val kind = PersonalLexiconPolicy.classifyManualEntry(phrase) ?: return
@@ -46,36 +44,47 @@ internal object PersonalLexiconStore {
     }
 
     private fun storeEntry(context: Context, key: String, kind: PersonalEntryKind) {
+        val ctx = context.applicationContext
+        val previousEntries: Map<String, PersonalEntry>
+        val previousCipher: String?
         val snapshot: MutableMap<String, PersonalEntry>
         synchronized(lock) {
-            val entries = load(context)
-            val old = entries[key]
-            entries[key] = PersonalEntry(key, kind, (old?.count ?: 0) + 1)
-            // Trimming sorts the whole map, so it only runs when the cap is
-            // actually exceeded — never on every word boundary (typing lag).
-            val trimmed = if (entries.size > MAX_ENTRIES) {
-                entries.values
+            val entries = loadLocked(ctx)
+            if (storageState == StorageState.FAILED) return
+            previousEntries = LinkedHashMap(cachedEntries ?: entries)
+            previousCipher = cachedCipher
+            val mutable = LinkedHashMap(entries)
+            val old = mutable[key]
+            mutable[key] = PersonalEntry(key, kind, (old?.count ?: 0) + 1)
+            val trimmed = if (mutable.size > MAX_ENTRIES) {
+                mutable.values
                     .sortedWith(compareByDescending<PersonalEntry> { it.count }.thenBy { it.value.length })
                     .take(MAX_ENTRIES)
                     .associateBy { it.value }
                     .toMutableMap()
-            } else entries
-            cached = trimmed
+            } else mutable
+            cachedEntries = trimmed
             snapshot = LinkedHashMap(trimmed)
         }
+        val capturedGeneration = dataGeneration
         persistExecutor.execute {
-            runCatching { persist(context, snapshot) }
+            if (capturedGeneration != dataGeneration) return@execute
+            val ok = persistLocked(ctx, snapshot, capturedGeneration)
+            synchronized(lock) {
+                if (!ok) {
+                    cachedEntries = LinkedHashMap(previousEntries).toMutableMap()
+                    cachedCipher = previousCipher
+                    storageState = StorageState.FAILED
+                }
+            }
         }
     }
 
     fun completions(context: Context, prefix: String, limit: Int = 3): List<String> {
         if (prefix.isBlank()) return emptyList()
         return synchronized(lock) {
-            // Single pass + bounded select: a full sortedWith over the whole
-            // lexicon on every keystroke was typing lag (user: "الكتابة
-            // سيئة للغاية"). Keep only the best [limit] as we scan.
             val best = ArrayList<PersonalEntry>(limit.coerceIn(1, 5))
-            for (entry in load(context).values) {
+            for (entry in loadLocked(context.applicationContext).values) {
                 if (!PersonalLexiconPolicy.shouldSuggest(entry)) continue
                 if (!PersonalLexiconPolicy.matchesPrefix(entry, prefix)) continue
                 var inserted = false
@@ -96,12 +105,6 @@ internal object PersonalLexiconStore {
         }
     }
 
-    /**
-     * Completions for the text before the cursor. Multi-word entries match
-     * the trailing typed words; single words match the last typed prefix.
-     * Returns (value, replaceLength) pairs where replaceLength is the number
-     * of typed characters the suggestion replaces.
-     */
     fun completionsForContext(
         context: Context,
         textBeforeCursor: String,
@@ -112,7 +115,7 @@ internal object PersonalLexiconStore {
         val prefix = SmartSuggestionEngine.lastWordPrefix(trimmed)
         val result = ArrayList<Pair<String, Int>>(limit.coerceIn(1, 5))
         synchronized(lock) {
-            for (entry in load(context).values) {
+            for (entry in loadLocked(context.applicationContext).values) {
                 if (!PersonalLexiconPolicy.shouldSuggest(entry)) continue
                 if (PersonalLexiconPolicy.isMultiWord(entry.value)) {
                     val replace = PersonalLexiconPolicy.matchMultiWord(entry, trimmed)
@@ -127,28 +130,22 @@ internal object PersonalLexiconStore {
         return result
             .distinctBy { KeyboardTextNormalizer.normalize(it.first) }
             .sortedByDescending { (value, _) ->
-                synchronized(lock) { load(context)[value]?.count ?: 0 }
+                synchronized(lock) { loadLocked(context.applicationContext)[value]?.count ?: 0 }
             }
             .take(limit.coerceIn(1, 5))
     }
 
-    /**
-     * Correction candidates near [word] (length ±2, ranked by personal
-     * frequency) using a bounded top-k insert — never sorts the whole lexicon
-     * on the word-boundary correction path. Multi-word entries are skipped.
-     */
     fun wordCandidatesNear(context: Context, word: String, limit: Int = 60): List<String> {
         if (word.isBlank()) return emptyList()
         val n = word.length
         val bound = limit.coerceIn(1, 60)
         return synchronized(lock) {
             val best = ArrayList<PersonalEntry>(bound)
-            for (entry in load(context).values) {
+            for (entry in loadLocked(context.applicationContext).values) {
                 if (entry.kind != PersonalEntryKind.WORD || entry.value == word) continue
                 if (entry.value.any { it.isWhitespace() }) continue
                 if (kotlin.math.abs(entry.value.length - n) > 2) continue
-                var inserted = entry.count >= 2
-                if (!inserted) continue
+                if (entry.count < 1) continue
                 var position = best.size
                 for (i in best.indices) {
                     if (entry.count > best[i].count) {
@@ -166,65 +163,140 @@ internal object PersonalLexiconStore {
     fun addWord(context: Context, value: String): Boolean {
         val word = value.trim().replace(Regex("\\s+"), " ")
         if (PersonalLexiconPolicy.classifyManualEntry(word) != PersonalEntryKind.WORD) return false
+        val ctx = context.applicationContext
+        val previousEntries: Map<String, PersonalEntry>
+        val previousCipher: String?
+        val snapshot: Map<String, PersonalEntry>
         synchronized(lock) {
-            val entries = load(context)
-            entries[word] = PersonalEntry(word, PersonalEntryKind.WORD, maxOf(2, entries[word]?.count ?: 0))
-            cached = entries
-            val snapshot = LinkedHashMap(entries)
-            persistExecutor.execute {
-                runCatching { persist(context, snapshot) }
+            val entries = loadLocked(ctx)
+            if (storageState == StorageState.FAILED) return false
+            previousEntries = LinkedHashMap(cachedEntries ?: entries)
+            previousCipher = cachedCipher
+            val mutable = LinkedHashMap(entries)
+            mutable[word] = PersonalEntry(word, PersonalEntryKind.WORD, maxOf(2, mutable[word]?.count ?: 0))
+            cachedEntries = mutable
+            snapshot = LinkedHashMap(mutable)
+        }
+        val capturedGeneration = dataGeneration
+        persistExecutor.execute {
+            if (capturedGeneration != dataGeneration) return@execute
+            val ok = persistLocked(ctx, snapshot, capturedGeneration)
+            synchronized(lock) {
+                if (!ok) {
+                    cachedEntries = LinkedHashMap(previousEntries).toMutableMap()
+                    cachedCipher = previousCipher
+                    storageState = StorageState.FAILED
+                }
             }
         }
         return true
     }
 
     fun entries(context: Context): List<PersonalEntry> = synchronized(lock) {
-        load(context).values.sortedWith(compareBy<PersonalEntry> { it.kind.name }.thenBy { it.value })
+        loadLocked(context.applicationContext).values
+            .sortedWith(compareBy<PersonalEntry> { it.kind.name }.thenBy { it.value })
     }
 
     fun remove(context: Context, value: String) {
+        val ctx = context.applicationContext
+        val previousEntries: Map<String, PersonalEntry>
+        val previousCipher: String?
         val snapshot: Map<String, PersonalEntry>
         synchronized(lock) {
-            val entries = load(context)
-            entries.remove(value)
-            cached = entries
-            snapshot = LinkedHashMap(entries)
+            val entries = loadLocked(ctx)
+            if (storageState == StorageState.FAILED) return
+            previousEntries = LinkedHashMap(cachedEntries ?: entries)
+            previousCipher = cachedCipher
+            val mutable = LinkedHashMap(entries)
+            mutable.remove(value)
+            cachedEntries = mutable
+            snapshot = LinkedHashMap(mutable)
         }
+        val capturedGeneration = dataGeneration
         persistExecutor.execute {
-            runCatching { persist(context, snapshot) }
+            if (capturedGeneration != dataGeneration) return@execute
+            val ok = persistLocked(ctx, snapshot, capturedGeneration)
+            synchronized(lock) {
+                if (!ok) {
+                    cachedEntries = LinkedHashMap(previousEntries).toMutableMap()
+                    cachedCipher = previousCipher
+                    storageState = StorageState.FAILED
+                }
+            }
         }
     }
 
     fun clear(context: Context) {
         synchronized(lock) {
-            cached = mutableMapOf()
+            cachedEntries = mutableMapOf()
+            cachedCipher = null
+            storageState = StorageState.ABSENT
+            dataGeneration++
         }
         persistExecutor.execute {
             runCatching {
-                context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .edit().remove(KEY_DATA).apply()
+                context.applicationContext
+                    .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit().remove(KEY_DATA).commit()
+                keyProvider.deleteKey(KEY_ALIAS)
             }
         }
     }
 
     fun clearPersonalData(context: Context) {
+        val ctx = context.applicationContext
+        val previousEntries: Map<String, PersonalEntry>
+        val previousCipher: String?
         val snapshot: Map<String, PersonalEntry>
         synchronized(lock) {
-            val retained = load(context).filterValues { it.kind == PersonalEntryKind.WORD }.toMutableMap()
-            cached = retained
+            val entries = loadLocked(ctx)
+            if (storageState == StorageState.FAILED) return
+            previousEntries = LinkedHashMap(cachedEntries ?: entries)
+            previousCipher = cachedCipher
+            val retained = entries.filterValues { it.kind == PersonalEntryKind.WORD }.toMutableMap()
+            cachedEntries = retained
             snapshot = LinkedHashMap(retained)
         }
+        val capturedGeneration = dataGeneration
         persistExecutor.execute {
-            runCatching { persist(context, snapshot) }
+            if (capturedGeneration != dataGeneration) return@execute
+            val ok = persistLocked(ctx, snapshot, capturedGeneration)
+            synchronized(lock) {
+                if (!ok) {
+                    cachedEntries = LinkedHashMap(previousEntries).toMutableMap()
+                    cachedCipher = previousCipher
+                    storageState = StorageState.FAILED
+                }
+            }
         }
     }
 
-    private fun load(context: Context): MutableMap<String, PersonalEntry> {
-        cached?.let { return it }
-        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private fun loadLocked(context: Context): MutableMap<String, PersonalEntry> {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val encrypted = prefs.getString(KEY_DATA, null)
-        val decoded = encrypted?.let { runCatching { decrypt(it) }.getOrNull() }.orEmpty()
-        val entries = decoded.lineSequence().mapNotNull { line ->
+        if (encrypted.isNullOrBlank()) {
+            storageState = StorageState.ABSENT
+            cachedEntries = mutableMapOf()
+            cachedCipher = null
+            return cachedEntries!!
+        }
+        if (encrypted == cachedCipher && cachedEntries != null) return cachedEntries!!
+        val key = keyProvider.getKey(KEY_ALIAS, allowCreate = false, hasCiphertext = true)
+        if (key == null) {
+            storageState = StorageState.FAILED
+            cachedCipher = encrypted
+            cachedEntries = null
+            return mutableMapOf()
+        }
+        val decrypted = try {
+            decrypt(encrypted, key)
+        } catch (t: Throwable) {
+            storageState = StorageState.FAILED
+            cachedCipher = encrypted
+            cachedEntries = null
+            return mutableMapOf()
+        }
+        val entries = decrypted.lineSequence().mapNotNull { line ->
             val parts = line.split('\t')
             if (parts.size != 3) return@mapNotNull null
             val kind = runCatching { PersonalEntryKind.valueOf(parts[0]) }.getOrNull() ?: return@mapNotNull null
@@ -234,11 +306,22 @@ internal object PersonalLexiconStore {
             }.getOrNull()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             value to PersonalEntry(value, kind, count)
         }.toMap().toMutableMap()
-        cached = entries
+        storageState = StorageState.OK
+        cachedEntries = entries
+        cachedCipher = encrypted
         return entries
     }
 
-    private fun persist(context: Context, entries: Map<String, PersonalEntry>) {
+    private fun persistLocked(context: Context, entries: Map<String, PersonalEntry>, capturedGeneration: Int): Boolean {
+        if (capturedGeneration != dataGeneration) return false
+        if (!KeyboardPrefs.isPersonalLearningEnabled(context)) return false
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val hasCipher = cachedCipher != null || prefs.contains(KEY_DATA)
+        val key = keyProvider.getKey(KEY_ALIAS, allowCreate = !hasCipher, hasCiphertext = hasCipher)
+            ?: run {
+                storageState = StorageState.FAILED
+                return false
+            }
         val plain = entries.values.joinToString("\n") { entry ->
             val encoded = Base64.encodeToString(
                 entry.value.toByteArray(StandardCharsets.UTF_8),
@@ -246,43 +329,52 @@ internal object PersonalLexiconStore {
             )
             "${entry.kind.name}\t${entry.count}\t$encoded"
         }
-        val encrypted = encrypt(plain)
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString(KEY_DATA, encrypted).apply()
+        val encrypted = try {
+            encrypt(plain, key)
+        } catch (t: Throwable) {
+            storageState = StorageState.FAILED
+            return false
+        }
+        val commitOk = prefs.edit().putString(KEY_DATA, encrypted).commit()
+        if (!commitOk) {
+            storageState = StorageState.FAILED
+            return false
+        }
+        val readBack = prefs.getString(KEY_DATA, null)
+        if (readBack != encrypted) {
+            storageState = StorageState.FAILED
+            return false
+        }
+        val decrypted = try {
+            decrypt(readBack, key)
+        } catch (t: Throwable) {
+            storageState = StorageState.FAILED
+            return false
+        }
+        if (decrypted != plain) {
+            storageState = StorageState.FAILED
+            return false
+        }
+        cachedCipher = encrypted
+        storageState = StorageState.OK
+        return true
     }
 
-    private fun encrypt(plain: String): String {
+    private fun encrypt(plain: String, key: SecretKey): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        cipher.init(Cipher.ENCRYPT_MODE, key)
         val encrypted = cipher.doFinal(plain.toByteArray(StandardCharsets.UTF_8))
         val payload = cipher.iv + encrypted
         return Base64.encodeToString(payload, Base64.NO_WRAP)
     }
 
-    private fun decrypt(encoded: String): String {
+    private fun decrypt(encoded: String, key: SecretKey): String {
         val payload = Base64.decode(encoded, Base64.NO_WRAP)
         require(payload.size > 12) { "Invalid encrypted lexicon payload" }
         val iv = payload.copyOfRange(0, 12)
         val ciphertext = payload.copyOfRange(12, payload.size)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
         return String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8)
-    }
-
-    private fun getOrCreateKey(): SecretKey {
-        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        generator.init(
-            KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setRandomizedEncryptionRequired(true)
-                .build()
-        )
-        return generator.generateKey()
     }
 }

@@ -1646,6 +1646,7 @@ class LiquidGlassImeService : InputMethodService() {
         // Learn only after a completed token boundary. Password and no-learning
         // fields are excluded by isSensitiveEditor(); personal identifiers have
         // their own explicit opt-in, separate from ordinary vocabulary learning.
+        val learningOrigin = if (clipboardPasteInProgress) LearningOrigin.CLIPBOARD_PASTE else LearningOrigin.TYPED
         if (newSelStart > oldSelStart && !isSensitiveEditor()) {
             val learnWords = KeyboardPrefs.isPersonalLearningEnabled(this)
             val learnPersonalData = KeyboardPrefs.isPersonalDataLearningEnabled(this)
@@ -1655,21 +1656,57 @@ class LiquidGlassImeService : InputMethodService() {
                 if (boundary != null && (boundary.isWhitespace() || boundary in ".,;:!?؟،")) {
                     runCatching {
                         PersonalLexiconPolicy.completedToken(before)?.let { token ->
-                            PersonalLexiconStore.learnCompletedToken(
-                                this,
-                                token,
-                                allowPersonalData = learnPersonalData,
-                                allowWords = learnWords
-                            )
-                            if (learnWords) {
+                            val tokenCategory = PersonalLexiconPolicy.classify(token, learnPersonalData, learnWords)
+                            if (tokenCategory != null) {
+                                val category = when (tokenCategory) {
+                                    PersonalEntryKind.EMAIL -> LearningCategory.EMAIL
+                                    PersonalEntryKind.PHONE -> LearningCategory.PHONE
+                                    PersonalEntryKind.WORD -> LearningCategory.WORD
+                                }
+                                if (LearningEligibilityPolicy.canLearn(
+                                        masterEnabled = learnWords,
+                                        personalDataEnabled = learnPersonalData,
+                                        sensitiveEditor = false,
+                                        noPersonalizedLearning = false,
+                                        origin = learningOrigin,
+                                        category = category
+                                    )
+                                ) {
+                                    PersonalLexiconStore.learnCompletedToken(
+                                        this,
+                                        token,
+                                        allowPersonalData = learnPersonalData,
+                                        allowWords = learnWords
+                                    )
+                                }
+                            }
+                            if (learnWords && LearningEligibilityPolicy.canLearn(
+                                    masterEnabled = learnWords,
+                                    personalDataEnabled = learnPersonalData,
+                                    sensitiveEditor = false,
+                                    noPersonalizedLearning = false,
+                                    origin = learningOrigin,
+                                    category = LearningCategory.PHRASE
+                                )
+                            ) {
                                 // Multi-word names/expressions (e.g. «محمد عبد الرحيم»)
-                                // are learned as one unit after two uses.
+                                // are learned as one unit after one valid use.
                                 PersonalLexiconPolicy.completedPhrase(before)?.let { phrase ->
                                     PersonalLexiconStore.learnCompletedPhrase(this, phrase, allowWords = true)
                                 }
+                            }
+                            if (learnWords) {
                                 val prevWord = before.dropLast(token.length).trimEnd()
                                     .split(whitespacePattern).lastOrNull()
-                                if (prevWord != null) {
+                                if (prevWord != null && LearningEligibilityPolicy.canLearn(
+                                        masterEnabled = learnWords,
+                                        personalDataEnabled = learnPersonalData,
+                                        sensitiveEditor = false,
+                                        noPersonalizedLearning = false,
+                                        origin = learningOrigin,
+                                        category = LearningCategory.NEXT_WORD
+                                    )
+                                ) {
                                     NextWordStore.learn(this, prevWord, token)
                                 }
                             }
@@ -1743,6 +1780,7 @@ class LiquidGlassImeService : InputMethodService() {
 
     /** Undo stack for automatic corrections (user bug B). Main thread only. */
     private val correctionHistory = CorrectionHistory()
+    @Volatile private var clipboardPasteInProgress = false
     /** Correction math never blocks the space key (user bug A). */
     private val correctionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "MOZERA-Autocorrect").apply { isDaemon = true }
@@ -2303,6 +2341,7 @@ class LiquidGlassImeService : InputMethodService() {
                         isClipboardChip = isClipboardChip
                     )
                     correctionRequestId += 1
+                    if (isClipboardChip) clipboardPasteInProgress = true
                     // Every InputConnection edit returns Boolean (review fix):
                     // record each result, stop on a `false`, and never consume
                     // the clipboard chip when a delete/commit was refused.
@@ -2369,13 +2408,23 @@ class LiquidGlassImeService : InputMethodService() {
                         // stale replaceLength. No compensating edits.
                         updateSmartSuggestions()
                     }
+                    if (isClipboardChip) clipboardPasteInProgress = false
                     if (!isClipboardChip && operationsOk && plan.textToCommit.isNotEmpty()) {
                         val normalized = KeyboardTextNormalizer.normalize(plan.textToCommit)
                         if (plan.textToCommit.contains(' ')) PhraseStore.recordUsage(plan.textToCommit)
                         if (normalized.isNotEmpty()) {
                             val lastBefore = before.dropLast(selected.replaceLength.coerceAtMost(before.length))
                                 .trimEnd().substringAfterLast(' ')
-                            if (lastBefore.isNotEmpty()) NextWordStore.learn(this@LiquidGlassImeService, lastBefore, plan.textToCommit.substringAfterLast(' '))
+                            if (lastBefore.isNotEmpty() && LearningEligibilityPolicy.canLearn(
+                                    masterEnabled = KeyboardPrefs.isPersonalLearningEnabled(this@LiquidGlassImeService),
+                                    personalDataEnabled = KeyboardPrefs.isPersonalDataLearningEnabled(this@LiquidGlassImeService),
+                                    sensitiveEditor = isSensitiveEditor(),
+                                    noPersonalizedLearning = false,
+                                    origin = LearningOrigin.ACCEPTED_SUGGESTION,
+                                    category = LearningCategory.NEXT_WORD
+                                )) {
+                                NextWordStore.learn(this@LiquidGlassImeService, lastBefore, plan.textToCommit.substringAfterLast(' '))
+                            }
                         }
                     }
                 }
@@ -2462,7 +2511,18 @@ class LiquidGlassImeService : InputMethodService() {
     /** A rejected correction teaches the keyboard to keep the user's word. */
     private fun learnRejectedCorrection(edit: CorrectionEdit) {
         runCatching {
-            if (edit.typedWord.isNotBlank()) PersonalLexiconStore.addWord(this, edit.typedWord)
+            if (edit.typedWord.isNotBlank() && !isSensitiveEditor() &&
+                LearningEligibilityPolicy.canLearn(
+                    masterEnabled = KeyboardPrefs.isPersonalLearningEnabled(this),
+                    personalDataEnabled = KeyboardPrefs.isPersonalDataLearningEnabled(this),
+                    sensitiveEditor = false,
+                    noPersonalizedLearning = false,
+                    origin = LearningOrigin.UNDO,
+                    category = LearningCategory.WORD
+                )
+            ) {
+                PersonalLexiconStore.addWord(this, edit.typedWord)
+            }
         }
     }
 

@@ -17,8 +17,8 @@ class PersonalLexiconPolicyTest {
     }
 
     @Test
-    fun personalWordsAreLearnedAfterTwoUses() {
-        assertFalse(PersonalLexiconPolicy.shouldSuggest(PersonalEntry("mozera", PersonalEntryKind.WORD, 1)))
+    fun personalWordsAreLearnedAfterOneUse() {
+        assertTrue(PersonalLexiconPolicy.shouldSuggest(PersonalEntry("mozera", PersonalEntryKind.WORD, 1)))
         assertTrue(PersonalLexiconPolicy.shouldSuggest(PersonalEntry("mozera", PersonalEntryKind.WORD, 2)))
         assertTrue(PersonalLexiconPolicy.shouldSuggest(PersonalEntry("momen@example.com", PersonalEntryKind.EMAIL, 1)))
     }
