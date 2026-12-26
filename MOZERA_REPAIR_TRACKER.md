@@ -522,3 +522,17 @@ Verification:
 - assembleDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL
 - APK SHA-256: a5e190933b438342682abcb68637dc47bf32d883f03dece839fcfd7252f13905
 - Device/emulator verification: NOT RUN.
+
+### 2026-12-26 — Full maintenance/security/feature audit Revision 2 (Buffy)
+Branch: freebuff/mozera-repairs. Starting/final HEAD: 943b04eaa2ebc6598f2ecaa3d83ab743ca43e42b.
+- Verified build/test/lint/assemble and APK SHA on current HEAD.
+- compileDebugKotlin: BUILD SUCCESSFUL.
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: 63 classes, 550 tests, 0 failures, 0 errors, 0 skipped.
+- lintDebug -PmozeraOfflineDictionaries=true: 0 errors, 55 warnings.
+- assembleDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL.
+- APK: app/build/outputs/apk/debug/app-debug.apk; SHA-256 a5e190933b438342682abcb68637dc47bf32d883f03dece839fcfd7252f13905; signed with Android Debug certificate (SHA-256 410908bc...).
+- CI run 51936462462 (Build Debug APK) on exact HEAD: conclusion success; job build success; artifacts unit-test-reports (17908345031), lint-report (17908210871), liquid-glass-keyboard-debug (17908145616).
+- Security scan: no gitleaks/trufflehog/semgrep available (NOT RUN); manual grep for secret patterns found no hardcoded credentials; backup rules allowlist only liquid_glass_prefs.xml; FileProvider not exported; no analytics/crash SDK in dependencies.
+- Device/emulator verification: NOT RUN. Android Keystore runtime, migration, latency, instrumentation tests remain NOT VERIFIED.
+- Batch 13: OPEN (dispatch/device evidence unavailable); dynamic suggestion slot creation beyond 8 NOT implemented.
+- Protected untracked paths preserved: dist/, docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/.
