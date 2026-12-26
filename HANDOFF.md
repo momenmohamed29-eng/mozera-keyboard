@@ -555,3 +555,86 @@ Documentation-only correction (no production code or tests changed):
 - Protected untracked paths preserved untouched: dist/,
   docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/.
 
+
+TAKEOVER UPDATE — 2026-12-26 (Buffy, batch 11)
+-----------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- Starting HEAD for Batch 11: 570ce358feb870d30cd6d4d69239ea49b8634a04
+- Batch 11 implementation + tests commit:
+  ae0b2234074eea4e917457733805a8eb70eefa80
+- The Batch 11 documentation commit is a separate commit on top of ae0b2234;
+  run `git rev-parse HEAD` for the exact branch tip.
+- Pushed fast-forward to origin/freebuff/mozera-repairs; no force, no amend,
+  no history rewrite.
+- Protected untracked paths preserved untouched: dist/,
+  docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/.
+
+Root cause — blank/white clipboard image preview cards:
+- Image discovery, URI/MIME handling, storage, persistence, preview decoding
+  and insertion gating were valid. Decoded previews were cached and the
+  stored files were insertable.
+- HonorGlassBridge.recolor(root) walks every view under the keyboard root and
+  set an ImageView colorFilter (PorterDuff.Mode.SRC_IN with the adaptive label
+  colour, white or black) on every ImageView. Clipboard image thumbnails are
+  plain ImageViews, so the SRC_IN filter replaced the decoded bitmap with a
+  solid label-coloured rectangle — a white/blank (or dark) tile. The image
+  file and cached bitmap stayed intact, so tapping the tile still inserted
+  the real image through commitContent.
+- Every keyboard/panel rebuild while the adaptive colour picker was active
+  re-applied the filter (labelColor set while the keyboard was open), so all
+  six image tiles captured while the keyboard was open rendered blank.
+
+Production changes (ae0b2234):
+- HonorGlassBridge: added TAG_KEEP_OWN_COLORS tag and keepOwnColors(view);
+  the recolor walk skips the label filter for marked content ImageViews and
+  clears any leftover filter/tag. The decision is the pure policy
+  AdaptiveLabelRecolorPolicy.shouldApplyLabelFilter(isImageView,
+  keepOwnColors).
+- ClipboardPanel image tile: marked with HonorGlassBridge.keepOwnColors at
+  creation; applyBitmap clears colorFilter before binding the decoded bitmap;
+  showBrokenPlaceholder resets colorFilter, scaleType (FIT_CENTER) and padding
+  so a failed preview after a bound image shows the explicit dark/red broken
+  placeholder with the gallery icon instead of a stretched or blank tile.
+- Discovery, MIME/URI validation, storage/persistence, retention, type-aware
+  deletion, preview orchestrator, insertion behaviour and pinned/in-use/
+  preview/insertion protections were unchanged.
+
+Tests added (+6, suite 507 -> 513, 0 failures/errors/skipped):
+- AdaptiveLabelRecolorPolicyTest (new, 3): real content image is never
+  filtered, decorative icon is filtered, non-ImageView never handled.
+- PreviewDecodeOrchestratorTest (+2): failed preview of one image leaves
+  another valid image READY and insertable while the failed one is FAILED
+  and not insertable; multiple images cached independently and duplicate
+  requests reuse cached previews without new decodes.
+- ClipboardImageCleanupTest (+1): production cleanupExpired protects an
+  expired image while its preview decode is active (orchestrator
+  activeFileNames) and removes it after the decode ends.
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: 513 tests, 0 failures,
+  0 errors, 0 skipped
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors,
+  53 warnings
+- assembleDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL
+- APK SHA-256: 416c88ea3641ac3d3f148a1583c25788a8e958bcb2b0525d442fed1b90a1455c
+- NOT VERIFIED ON DEVICE OR EMULATOR: no physical device or emulator; no
+  instrumentation tests run. The Honor adaptive recolor walk (reflection
+  over the MagicOS material framework) and the real rendered tile appearance
+  could not be executed in this workspace. On-device check needed: on Honor
+  with adaptive labels, open the clipboard panel and confirm real thumbnails
+  render (no solid white/dark tiles), broken files still show the dark/red
+  placeholder, and insertion still works.
+
+Remaining limitations / open items:
+- The recolor protection relies on the explicit keepOwnColors marker; any
+  future ImageView showing real content under the keyboard root must be
+  marked the same way.
+- Clipboard image preview redesign remains open; this batch fixes the
+  blank/white rendering root cause only.
+- All earlier open items (contextual emoji suggestions, settings search,
+  four-row most-used emoji UI, translation compact area, floating/one-handed
+  bounds, Gboard height parity, device verification) remain open/unchanged.
+
