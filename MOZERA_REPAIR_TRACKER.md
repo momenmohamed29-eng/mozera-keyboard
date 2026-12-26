@@ -426,3 +426,34 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Production uses ViewConfiguration.scaledTouchSlop passed into policy.
 - SuggestionTouchPolicy aliases updated; 541 JVM tests pass (0 failures).
 - NOT verified on device/emulator; dynamic slot cap (8) remains.
+
+### 2026-12-26 — Batch 13 corrective completion (revision 2)
+
+- Branch: freebuff/mozera-repairs
+- Starting HEAD: c68ba92167173d314a61555183a0553164af519c
+- Code commit: 1daab48013b99a1d34c0beaaab32469cf8e9cc9b
+- Documentation commit: separate commit on top of the code commit.
+- Scope: suggestion strip gesture safety (touch dispatch, pointer handling,
+  latched drag, async rebind safety, hide termination, strict horizontal
+  dominance, policy tie rule).
+- Production changes:
+  - New SuggestionStripScrollView observes the full touch stream via
+    dispatchTouchEvent (reliable original DOWN even when a chip consumes it).
+  - Active pointer ID tracking with rebase on pointer-up; multi-touch marks
+    the gesture non-tappable.
+  - Latched drag decision (suggestionDragOccurred) survives small return
+    movement; cleared only on terminal.
+  - renderSuggestions defers rebinding while a gesture is active.
+  - Empty list (hide) resets gesture state.
+  - SuggestionTouchPolicy: strict horizontal dominance (> instead of >=).
+- SuggestionBarLayoutPolicy production call sites (re-checked): chipMaxWidthPx
+  only. visibleCount/fittingCount/needsHorizontalScroll/inPlaceUpdateAllowed
+  are not wired. Eight pre-created chip slots remain the fixed cap; dynamic
+  slot creation is NOT implemented.
+- Tests: 542 total, 0 failures, 0 errors, 0 skipped (was 541; +1 tie rule).
+- Build: compileDebugKotlin success; lint 0 errors / 53 warnings; assembleDebug
+  success.
+- APK SHA-256: c0542c31730a803fed2d6938eb6edc1771b2a81d5570d872c88a22d21d8f9ac8
+- Robolectric/instrumentation dispatch tests: NOT RUN (no emulator/Robolectric).
+- Device/emulator verification: NOT RUN / PENDING.
+- Batch 13 status: OPEN (dispatch/device evidence unavailable).

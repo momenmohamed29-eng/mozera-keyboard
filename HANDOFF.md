@@ -909,3 +909,127 @@ Remaining limitations:
 - Dynamic suggestion slot count still capped at 8 pre-created slots.
 - Emoji, translation, floating/one-handed and unrelated repairs remain
   untouched/open.
+
+
+TAKEOVER UPDATE — 2026-12-26 (Buffy, batch 13 corrective completion, revision 2)
+-------------------------------------------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- Batch 13 corrective starting HEAD: c68ba92167173d314a61555183a0553164af519c
+- Batch 13 corrective implementation commit: 1daab48013b99a1d34c0beaaab32469cf8e9cc9b
+- Documentation commit: separate commit directly on top of the code commit;
+  run `git rev-parse HEAD` for the exact branch tip after docs commit.
+- Protected untracked paths preserved untouched: dist/,
+  docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/.
+
+Root causes addressed (corrective revision):
+- Parent-only OnTouchListener did not reliably observe the original DOWN when a
+  child chip consumed the stream; origin could stay zero and gestures could be
+  misclassified. Replaced with a custom SuggestionStripScrollView that observes
+  every event through dispatchTouchEvent (top of the dispatch chain for the
+  view), so DOWN is always captured.
+- Multi-pointer transitions called resetSuggestionGestureState(), zeroing the
+  origin and dropping a latched drag. Now the active pointer ID is tracked,
+  surviving pointers are chosen on POINTER_UP, and the origin is rebased to the
+  surviving pointer without clearing an already-latched drag.
+- Suppression was recomputed from final displacement on UP and could be cleared
+  when the finger returned near the origin. A drag decision is now latched
+  (suggestionDragOccurred) for the rest of the gesture and never cleared by
+  later small movement.
+- Horizontal dominance used >=, so an exact diagonal tie was classified as
+  horizontal. Changed to strict > so ties are not horizontal.
+- Asynchronous suggestion updates could rebind chip text/click closures during a
+  live press and retarget a chip. renderSuggestions now defers rebinding while
+  a gesture is active (pendingSuggestions) and applies it after terminal.
+- Hiding the strip (empty list) did not terminate an active gesture. It now
+  resets gesture state before going GONE.
+- State fields added: suggestionDragOccurred, suggestionMultiTouchOccurred,
+  suggestionGestureActive, pendingSuggestions. resetSuggestionGestureState()
+  clears all of them.
+
+Implementation files:
+- app/src/main/java/com/liquidglass/keyboard/SuggestionStripScrollView.kt (new)
+- app/src/main/java/com/liquidglass/keyboard/LiquidGlassImeService.kt
+- app/src/main/java/com/liquidglass/keyboard/SuggestionTouchPolicy.kt
+- app/src/test/java/com/liquidglass/keyboard/SuggestionTouchPolicyTest.kt
+
+SuggestionBarLayoutPolicy production usage (re-checked at this HEAD):
+- Only SuggestionBarLayoutPolicy.chipMaxWidthPx is called in production
+  (LiquidGlassImeService.kt). visibleCount, fittingCount, needsHorizontalScroll
+  and inPlaceUpdateAllowed are NOT wired into runtime. Eight pre-created chip
+  slots remain the fixed cap; dynamic slot creation is NOT implemented.
+
+Tests:
+- SuggestionTouchPolicyTest: 542 total suite (was 541), 0 failures, 0 errors,
+  0 skipped. Added equalDiagonalMovementIsNotHorizontalDrag.
+- New policy scenario covers strict tie rule (20,20) not horizontal, (21,20)
+  horizontal, (20,21) not.
+- Robolectric/instrumentation dispatch tests: NOT RUN (no emulator/Robolectric
+  dependency in this environment). Pure JVM policy tests remain; they do not
+  prove Android MotionEvent dispatch. This keeps Batch 13 OPEN per the
+  acceptance gates.
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: 542 tests, 0 failures,
+  0 errors, 0 skipped
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors,
+  53 warnings
+- assembleDebug: BUILD SUCCESSFUL
+- APK: app/build/outputs/apk/debug/app-debug.apk
+- APK SHA-256: c0542c31730a803fed2d6938eb6edc1771b2a81d5570d872c88a22d21d8f9ac8
+- Device/emulator verification: NOT RUN / PENDING. No physical device or
+  emulator available; no instrumentation tests run. Horizontal swipe feel, tap
+  reliability after scroll, parent interception, multi-touch and rebuild
+  behavior are NOT verified on Android runtime.
+
+Remaining limitations:
+- Fixed eight-chip cap remains; dynamic suggestion slots beyond eight are a
+  separate open requirement and are not implemented.
+- Robolectric/instrumentation dispatch tests for the real view hierarchy were
+  not run; the custom dispatchTouchEvent path is compiled and unit-tested only
+  at policy level.
+- Emoji, translation, floating/one-handed, clipboard image preview, toolbar
+  and unrelated repairs remain open/unchanged.
+- All earlier open repair groups remain open.
+
+Gate status (Batch 13 corrective):
+- Gates 1-7 (state machine, DOWN observation, coordinate consistency, runtime
+  slop, strict direction, latched drag, terminal cleanup): implemented in code,
+  policy-level tested; Android-dispatch proof NOT RUN.
+- Gate 8 (multi-touch safe): implemented; NOT dispatch-tested.
+- Gate 9 (drag never commits): click listener guards added; NOT dispatch-tested.
+- Gate 10 (fresh tap after drag): next-DOWN reset now reliable via dispatch;
+  NOT dispatch-tested.
+- Gate 11 (parent interception/child cancel): dispatch observation improves
+  coverage; NOT dispatch-tested.
+- Gate 12 (multi-touch/pointer): implemented; NOT dispatch-tested.
+- Gate 13 (no zero-origin transition): rebase keeps origin; NOT dispatch-tested.
+- Gate 14 (hide/rebuild/detach no stale state): hide resets; rebuild already
+  resets on creation; NOT dispatch-tested.
+- Gate 15 (async rebind cannot retarget): deferred; unit-level only.
+- Gate 16 (no wrong/duplicate commit): guards retained; NOT dispatch-tested.
+- Gate 17 (behavioral tests pass, pure policy not substitute): 542 JVM tests
+  pass, but Android dispatch tests NOT RUN -> NOT VERIFIED.
+- Gate 18 (SuggestionBarLayoutPolicy docs match call sites): verified
+  (chipMaxWidthPx only).
+- Gate 19 (eight-chip cap documented): documented.
+- Gate 20 (suggestion/clipboard/InputConnection/auto-spacing regressions):
+  unit suite green; no Android runtime verification.
+- Gate 21 (compile, unit, Robolectric/instrumentation, lint, APK): compile/unit/
+  lint/APK pass; Robolectric/instrumentation NOT RUN -> NOT VERIFIED.
+- Gate 22 (machine-readable test totals retained): XML totals recorded (542/0/0/0).
+- Gate 23 (APK-file SHA-256 verified+uploaded): computed (sidecar not yet
+  committed to repo; CI workflow uploads APK only).
+- Gate 24 (APK/tests/lint/checksum tied to final HEAD): pending push/CI.
+- Gate 25 (independent final diff review no unresolved defect): self-review
+  performed on changed files; no second independent reviewer available.
+- Gate 26 (HANDOFF/tracker updated without history loss): this update appends.
+- Gate 27 (code/docs commits pushed normally, HEAD match): pending.
+- Gate 28 (CI succeeds on final HEAD): pending.
+- Gate 29 (device/emulator status honest): NOT VERIFIED, stated honestly.
+- Gate 30 (any failed/evidence-less gate keeps OPEN): Batch 13 remains OPEN.
+
+Final decision: Batch 13 OPEN (Android dispatch/device verification unavailable
+and not proven; no claim of closure).
