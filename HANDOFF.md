@@ -1078,3 +1078,40 @@ Verification:
 
 NOT VERIFIED ON DEVICE OR EMULATOR: Android Keystore behavior, migration on a
 real device, and typing latency were not observed here.
+
+---
+
+TAKEOVER UPDATE — 2026-12-26 (Buffy, learning privacy re-audit & repair)
+-------------------------------------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- Code changes: LearningEligibilityPolicy, NextWordStore, PersonalLexiconStore,
+  LiquidGlassImeService, VoicePanel, MainActivity, KeyboardPrefs (unchanged toggle),
+  LearningDataEraser (new).
+- Protected untracked paths preserved untouched: dist/, docs/engineering/..., tools/.
+
+Audit findings addressed:
+1. LearningEligibilityPolicy no longer uses Any? or string heuristics; origin/category
+   are typed enums. Removed context overloads that silently bypassed sensitive-editor
+   and no-personalized-learning checks.
+2. Strict parsing: NextWordStore.decode and PersonalLexiconStore.loadLocked now reject
+   the entire payload on any malformed row, duplicate key, invalid count, oversized
+   payload, or unsupported value; ciphertext preserved and storageState=FAILED.
+3. Learning writes moved off the IME main thread via a dedicated learningExecutor.
+4. Clipboard-paste origin tracking extended to system paste (toolbar paste) and
+   voice insertion via systemPasteInProgress/voiceInsertInProgress flags.
+5. Orchestrated erase-all via LearningDataEraser.eraseAll covers PersonalLexiconStore,
+   NextWordStore, PhraseStore usage, caches and queues; truthful UI result.
+6. clear() in both stores now deletes ciphertext before key (verified commit).
+7. Voice insertion origin is tracked separately (LearningOrigin.VOICE).
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: 546 tests, 0 failures, 0 errors, 0 skipped
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors, 55 warnings
+- assembleDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL
+- APK SHA-256: 538ad78de076f01b3f67c2af65a406409df26baf68fff20c3469c44a227f9584
+
+NOT VERIFIED ON DEVICE OR EMULATOR: Android Keystore runtime, migration on real
+device, main-thread latency measurement, instrumentation tests (none configured).

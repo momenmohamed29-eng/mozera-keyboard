@@ -477,3 +477,11 @@ Code commit: e8375ec23e3a3623b52835895629c5efce03dafe (docs commit follows)
   assembleDebug success; APK SHA-256
   f2a27f4f45aa21fe53b727d013c76a67d39519f2af7ea60f368ddb9ff88fcbb6.
 - Device/emulator verification: NOT RUN / PENDING.
+
+### 2026-12-26 — Learning privacy re-audit & repair (ISSUE-029/030/031/034)
+- Branch: freebuff/mozera-repairs
+- Typed LearningEligibilityPolicy (no Any?/string heuristics); strict store parsing;
+  off-main-thread learning; extended paste/voice origin tracking; orchestrated erase-all.
+- Verification: 546 tests, 0 failures; lint 0 errors, 55 warnings; assemble OK.
+- APK SHA-256: 538ad78de076f01b3f67c2af65a406409df26baf68fff20c3469c44a227f9584
+- NOT VERIFIED ON DEVICE/EMULATOR.
