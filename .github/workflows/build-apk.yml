@@ -130,10 +130,38 @@ jobs:
           echo "Actual APK signing certificate: $actual"
           test "$actual" = "$expected"
 
-      - name: Upload APK
+      - name: Compute APK SHA-256
+        run: |
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          sha256sum "$APK" > app/build/outputs/apk/debug/app-debug.apk.sha256
+          cat app/build/outputs/apk/debug/app-debug.apk.sha256
+
+      - name: Upload APK and checksum
         uses: actions/upload-artifact@v7
         with:
           name: liquid-glass-keyboard-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/debug/app-debug.apk.sha256
           retention-days: 7
           if-no-files-found: error
+
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-test-reports
+          path: app/build/test-results/testDebugUnitTest/*.xml
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Upload lint report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lint-report
+          path: |
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
+          retention-days: 7
+          if-no-files-found: warn
