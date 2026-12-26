@@ -601,6 +601,76 @@ class PreviewDecodeOrchestratorTest {
     }
 
     @Test
+    fun failedPreviewOfOneImageLeavesAnotherValidImageReadyAndInsertable() {
+        val h = Harness()
+        h.decode = { name, _ -> if (name == FILE) "invalid" else "bitmap-$name" }
+        var failedResult: String? = "unset"
+        var validResult: String? = "unset"
+        h.orchestrator.request(FILE, 96) { failedResult = it }
+        h.orchestrator.request(OTHER, 96) { validResult = it }
+        h.runNextTask()
+        h.runNextTask()
+        assertNull(failedResult)
+        assertEquals("bitmap-$OTHER", validResult)
+        val failedState = h.orchestrator.state(FILE)
+        val validState = h.orchestrator.state(OTHER)
+        assertEquals(ClipboardImagePreviewPolicy.PreviewState.FAILED, failedState)
+        assertEquals(ClipboardImagePreviewPolicy.PreviewState.READY, validState)
+        assertFalse(ClipboardImagePreviewPolicy.canInsert(failedState))
+        assertTrue(ClipboardImagePreviewPolicy.canInsert(validState))
+        assertNull(h.orchestrator.cachedReady(FILE))
+        assertEquals("bitmap-$OTHER", h.orchestrator.cachedReady(OTHER))
+    }
+
+    @Test
+    fun multipleImagesAreCachedIndependentlyAndDuplicateRequestsReuseEachPreview() {
+        val h = Harness()
+        h.decode = { name, _ -> "bitmap-$name" }
+        val third = "mozera_third.png"
+        h.identities[third] = PreviewFileIdentity(true, 300L, 3000L)
+        var first: String? = null
+        var second: String? = null
+        var thirdResult: String? = "unset"
+        h.orchestrator.request(FILE, 96) { first = it }
+        h.orchestrator.request(OTHER, 96) { second = it }
+        h.orchestrator.request(third, 96) { thirdResult = it }
+        assertEquals(3, h.pendingTaskCount())
+        h.runNextTask()
+        h.runNextTask()
+        h.runNextTask()
+        assertEquals("bitmap-$FILE", first)
+        assertEquals("bitmap-$OTHER", second)
+        assertEquals("bitmap-$third", thirdResult)
+        assertEquals(3, h.orchestrator.cachedEntryCount())
+        assertEquals(3, h.decoderCalls)
+
+        // Duplicate requests for every image hit the cache: no new decode.
+        var firstAgain: String? = null
+        var secondAgain: String? = null
+        var thirdAgain: String? = "unset"
+        h.orchestrator.request(FILE, 96) { firstAgain = it }
+        h.orchestrator.request(OTHER, 96) { secondAgain = it }
+        h.orchestrator.request(third, 96) { thirdAgain = it }
+        assertEquals("bitmap-$FILE", firstAgain)
+        assertEquals("bitmap-$OTHER", secondAgain)
+        assertEquals("bitmap-$third", thirdAgain)
+        assertFalse(h.hasPendingTasks())
+        assertEquals(3, h.decoderCalls)
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.READY,
+            h.orchestrator.state(FILE)
+        )
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.READY,
+            h.orchestrator.state(OTHER)
+        )
+        assertEquals(
+            ClipboardImagePreviewPolicy.PreviewState.READY,
+            h.orchestrator.state(third)
+        )
+    }
+
+    @Test
     fun activeFileNamesReportsOnlyInFlightOperations() {
         val h = Harness()
         assertTrue(h.orchestrator.activeFileNames().isEmpty())

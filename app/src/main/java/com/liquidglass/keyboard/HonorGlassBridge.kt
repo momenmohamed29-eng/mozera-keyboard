@@ -472,6 +472,19 @@ internal object HonorGlassBridge {
     private const val TAG_ORIG_TEXT = 0x6c6b0015
     private const val TAG_OURS_TEXT = 0x6c6b0016
     private const val TAG_ORIG_FILTER = 0x6c6b0017
+    private const val TAG_KEEP_OWN_COLORS = 0x6c6b0018
+
+    /**
+     * Marks a view that shows real content (for example a clipboard image
+     * thumbnail) so the adaptive label recolour leaves its colours untouched.
+     */
+    fun keepOwnColors(view: View) {
+        view.setTag(TAG_KEEP_OWN_COLORS, true)
+        if (view is ImageView) view.colorFilter = null
+    }
+
+    private fun keepsOwnColors(view: View): Boolean =
+        view.getTag(TAG_KEEP_OWN_COLORS) == true
 
     /**
      * Repaint every label and icon under [root] with the current adaptive
@@ -514,6 +527,18 @@ internal object HonorGlassBridge {
                 }
             }
             is ImageView -> {
+                if (!AdaptiveLabelRecolorPolicy.shouldApplyLabelFilter(
+                        isImageView = true,
+                        keepOwnColors = keepsOwnColors(v)
+                    )
+                ) {
+                    // Real content (e.g. a clipboard image thumbnail) keeps its
+                    // own colours; an SRC_IN label filter would flatten it into
+                    // a solid label-coloured block (a misleading blank tile).
+                    if (v.colorFilter != null) v.colorFilter = null
+                    v.setTag(TAG_ORIG_FILTER, null)
+                    return
+                }
                 if (col == 0) {
                     val orig = v.getTag(TAG_ORIG_FILTER)
                     v.colorFilter = null
@@ -607,4 +632,18 @@ internal object BodyMaterialCachePolicy {
             cachedDark == requestedDark
 
     fun key(radiusDp: Int, dark: Boolean): Pair<Int, Boolean> = radiusDp to dark
+}
+
+/**
+ * Pure, JVM-testable rule for the Honor adaptive label recolour walk.
+ *
+ * The keyboard labels and decorative monochrome icons follow the sampled
+ * backdrop brightness using a SRC_IN colour filter. Image views that show
+ * real content (for example clipboard image thumbnails) must keep their own
+ * colours: the same filter would replace the picture with a solid
+ * label-coloured block while the underlying image stays valid.
+ */
+internal object AdaptiveLabelRecolorPolicy {
+    fun shouldApplyLabelFilter(isImageView: Boolean, keepOwnColors: Boolean): Boolean =
+        isImageView && !keepOwnColors
 }

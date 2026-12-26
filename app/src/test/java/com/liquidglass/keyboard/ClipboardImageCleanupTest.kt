@@ -600,6 +600,52 @@ class ClipboardImageCleanupTest {
         assertTrue(migrations().isEmpty())
     }
 
+    @Test
+    fun cleanupWhilePreviewDecodeIsActiveProtectsImageThenRemovesItWhenExpired() {
+        val now = 10_000 * hour
+        val expired = createImage("expired.png", now - 200 * hour)
+        prefs.values[ClipboardImagePersistence.KEY_IMAGES] = setOf(expired.name)
+        val pending = ArrayDeque<Runnable>()
+        val orchestrator = PreviewDecodeOrchestrator<String>(
+            executor = { task -> pending.addLast(task) },
+            probe = { name ->
+                val file = File(directory, name)
+                val exists = file.isFile
+                PreviewFileIdentity(
+                    exists = exists,
+                    sizeBytes = if (exists) file.length() else 0L,
+                    lastModifiedMs = if (exists) file.lastModified() else 0L
+                )
+            },
+            decoder = { _, _ -> "bitmap" },
+            releaser = {},
+            isUsable = { it != null && it != "invalid" },
+            deliver = { action -> action() }
+        )
+
+        var decodeResult: String? = "unset"
+        orchestrator.request(expired.name, 96) { decodeResult = it }
+        val activeDuringDecode = orchestrator.activeFileNames()
+        assertEquals(setOf(expired.name), activeDuringDecode)
+
+        // Cleanup while the preview decode is active must protect the image.
+        val during = cleanup(now, 168, protectedNames = activeDuringDecode)
+        assertFalse(during.changed)
+        assertTrue(during.removedImages.isEmpty())
+        assertTrue(expired.exists())
+        assertEquals(setOf(expired.name), storedSet(ClipboardImagePersistence.KEY_IMAGES))
+
+        pending.removeFirst().run()
+        assertEquals("bitmap", decodeResult)
+        assertTrue(orchestrator.activeFileNames().isEmpty())
+
+        // Once no preview decode is active, the same expired image is removed.
+        val after = cleanup(now, 168, protectedNames = orchestrator.activeFileNames())
+        assertEquals(setOf(expired.name), after.removedImages)
+        assertFalse(expired.exists())
+        assertTrue(storedSet(ClipboardImagePersistence.KEY_IMAGES).isNullOrEmpty())
+    }
+
     /** In-memory SharedPreferences used only to exercise production persistence logic. */
     private class FakeSharedPreferences : SharedPreferences {
         val values = mutableMapOf<String, Any?>()

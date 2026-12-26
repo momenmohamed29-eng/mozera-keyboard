@@ -774,8 +774,14 @@ import java.io.FileOutputStream
                         contentDescription = "جاري تحميل صورة من الحافظة"
                         tag = name
                         setOnClickListener { insertClipboardImage(name) }
+                        // Real content thumbnail: keep its own colours. The Honor
+                        // adaptive label recolour applies a SRC_IN filter to
+                        // plain ImageViews and would turn the whole tile into a
+                        // solid label-coloured (white/blank) block.
+                        HonorGlassBridge.keepOwnColors(this)
                     }
                     fun applyBitmap(bitmap: android.graphics.Bitmap) {
+                        thumb.colorFilter = null
                         thumb.imageTintList = null
                         thumb.setPadding(0, 0, 0, 0)
                         thumb.scaleType = ImageView.ScaleType.CENTER_CROP
@@ -785,6 +791,10 @@ import java.io.FileOutputStream
                     fun showBrokenPlaceholder() {
                         // Explicit error state: dark plate + gallery icon + red
                         // mark — clearly "cannot preview", never blank white.
+                        // Reset any layout/tint left from a previously bound image.
+                        thumb.colorFilter = null
+                        thumb.scaleType = ImageView.ScaleType.FIT_CENTER
+                        thumb.setPadding(dp(12), dp(12), dp(12), dp(12))
                         thumb.setImageResource(android.R.drawable.ic_menu_gallery)
                         thumb.imageTintList = android.content.res.ColorStateList.valueOf(
                             getColor(R.color.mozera_accent_soft)
