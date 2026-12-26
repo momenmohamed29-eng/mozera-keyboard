@@ -345,6 +345,9 @@ class LiquidGlassImeService : InputMethodService() {
         suggestionScrollStartY = 0
         suggestionScrollVerticalDistancePx = 0
         suggestionSuppressNextClick = false
+        suggestionDragOccurred = false
+        suggestionMultiTouchOccurred = false
+        suggestionGestureActive = false
     }
 
     /** Current available IME window content height in px (system bars excluded), or 0 if unknown. */
@@ -858,7 +861,7 @@ class LiquidGlassImeService : InputMethodService() {
             setInputView(onCreateInputView())
         }
         topBar.addView(quickButton, LinearLayout.LayoutParams(dp(42), dp(40)))
-        val suggestionScroll = HorizontalScrollView(this).apply {
+        val suggestionScroll = SuggestionStripScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             clipToPadding = false
@@ -937,51 +940,78 @@ class LiquidGlassImeService : InputMethodService() {
         // reset on every new gesture, cancel, pointer change and rebuild.
         suggestionTouchSlopPx = android.view.ViewConfiguration.get(this@LiquidGlassImeService).scaledTouchSlop
         resetSuggestionGestureState()
-        suggestionScroll.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    resetSuggestionGestureState()
-                    suggestionScrollStartX = event.x.toInt()
-                    suggestionScrollStartY = event.y.toInt()
-                    suggestionScrollLastX = suggestionScrollStartX
-                }
-                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
-                    resetSuggestionGestureState()
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val x = event.x.toInt()
-                    val y = event.y.toInt()
-                    val dx = x - suggestionScrollStartX
-                    val dy = y - suggestionScrollStartY
-                    suggestionScrollDistancePx = kotlin.math.abs(dx)
-                    suggestionScrollVerticalDistancePx = kotlin.math.abs(dy)
-                    suggestionScrollLastX = x
-                    if (SuggestionTouchPolicy.shouldSuppressClick(dx, dy, suggestionTouchSlopPx)) {
-                        suggestionScrollInProgress = true
-                        suggestionSuppressNextClick = true
-                    }
-                }
-                MotionEvent.ACTION_UP -> {
-                    val wasDrag = SuggestionTouchPolicy.shouldSuppressClick(
-                        suggestionScrollDistancePx,
-                        suggestionScrollVerticalDistancePx,
-                        suggestionTouchSlopPx
-                    )
-                    if (wasDrag) {
-                        suggestionScrollInProgress = true
-                        suggestionSuppressNextClick = true
-                    } else {
-                        suggestionScrollInProgress = false
-                        suggestionSuppressNextClick = false
-                        suggestionScrollDistancePx = 0
-                        suggestionScrollVerticalDistancePx = 0
-                    }
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    resetSuggestionGestureState()
+        // Observe the full touch stream through the view's dispatchTouchEvent so
+        // the original DOWN is never missed, even when a child chip consumes it.
+        suggestionScroll.slopPx = suggestionTouchSlopPx
+        suggestionScroll.gestureCallback = object : SuggestionStripScrollView.SuggestionGestureCallback {
+            override fun onDown(x: Int, y: Int) {
+                resetSuggestionGestureState()
+                suggestionGestureActive = true
+                suggestionScrollStartX = x
+                suggestionScrollStartY = y
+                suggestionScrollLastX = x
+            }
+            override fun onMove(dx: Int, dy: Int, dragOccurred: Boolean) {
+                suggestionScrollDistancePx = kotlin.math.abs(dx)
+                suggestionScrollVerticalDistancePx = kotlin.math.abs(dy)
+                suggestionScrollLastX = suggestionScrollStartX + dx
+                if (dragOccurred) {
+                    suggestionScrollInProgress = true
+                    suggestionSuppressNextClick = true
+                    suggestionDragOccurred = true
                 }
             }
-            false
+            override fun onMultiTouch() {
+                suggestionMultiTouchOccurred = true
+                suggestionScrollInProgress = true
+                suggestionSuppressNextClick = true
+                suggestionDragOccurred = true
+            }
+            override fun onRebase(x: Int, y: Int, dragOccurred: Boolean) {
+                suggestionScrollStartX = x
+                suggestionScrollStartY = y
+                suggestionScrollLastX = x
+                if (dragOccurred) {
+                    suggestionScrollInProgress = true
+                    suggestionSuppressNextClick = true
+                    suggestionDragOccurred = true
+                }
+            }
+            override fun onUp(x: Int, y: Int, dragOccurred: Boolean) {
+                val dx = x - suggestionScrollStartX
+                val dy = y - suggestionScrollStartY
+                val wasDrag = dragOccurred || suggestionDragOccurred ||
+                    SuggestionTouchPolicy.shouldSuppressClick(dx, dy, suggestionTouchSlopPx)
+                if (wasDrag) {
+                    suggestionScrollInProgress = true
+                    suggestionSuppressNextClick = true
+                    suggestionDragOccurred = true
+                    suggestionScrollDistancePx = kotlin.math.abs(dx).coerceAtLeast(suggestionScrollDistancePx)
+                    suggestionScrollVerticalDistancePx = kotlin.math.abs(dy).coerceAtLeast(suggestionScrollVerticalDistancePx)
+                } else {
+                    suggestionScrollInProgress = false
+                    suggestionSuppressNextClick = false
+                    suggestionDragOccurred = false
+                    suggestionScrollDistancePx = 0
+                    suggestionScrollVerticalDistancePx = 0
+                }
+                suggestionGestureActive = false
+                // Apply any suggestion update that was deferred during the gesture.
+                val pending = pendingSuggestions
+                if (pending != null) {
+                    pendingSuggestions = null
+                    handler.post { renderSuggestions(pending) }
+                }
+            }
+            override fun onCancel() {
+                resetSuggestionGestureState()
+                suggestionGestureActive = false
+                val pending = pendingSuggestions
+                if (pending != null) {
+                    pendingSuggestions = null
+                    handler.post { renderSuggestions(pending) }
+                }
+            }
         }
         // Measured strip width arrives after the first layout pass. Re-render
         // once with the real width (no per-keystroke estimate or layout loop).
@@ -2079,17 +2109,36 @@ class LiquidGlassImeService : InputMethodService() {
     private var suggestionScrollStartY = 0
     private var suggestionScrollVerticalDistancePx = 0
     private var suggestionSuppressNextClick = false
+    private var suggestionDragOccurred = false
+    private var suggestionMultiTouchOccurred = false
+    private var suggestionGestureActive = false
+    private var pendingSuggestions: List<KeyboardSuggestion>? = null
     private var suggestionTouchSlopPx = android.view.ViewConfiguration.get(this).scaledTouchSlop
     private var lastRenderedStripWidthPx = -1
 
     private fun renderSuggestions(suggestions: List<KeyboardSuggestion>) {
         val strip = suggestionStrip ?: return
+        // Defer rebinding while a finger is still pressing the strip so an
+        // asynchronous suggestion update cannot retarget a live press.
+        if (suggestionGestureActive) {
+            pendingSuggestions = suggestions
+            return
+        }
         val measuredWidth = (suggestionContainer?.width ?: 0).coerceAtLeast(0)
         if (measuredWidth > 0) suggestionStripWidthPx = measuredWidth
         if (suggestions == lastRenderedSuggestions && suggestionStripWidthPx == lastRenderedStripWidthPx) return
         lastRenderedSuggestions = suggestions
         lastRenderedStripWidthPx = suggestionStripWidthPx
-        suggestionContainer?.visibility = if (suggestions.isEmpty()) View.GONE else View.VISIBLE
+        if (suggestions.isEmpty()) {
+            // Hiding the strip terminates any in-flight gesture so stale state
+            // cannot survive a rebuild/hide.
+            if (suggestionGestureActive) {
+                resetSuggestionGestureState()
+            }
+            suggestionContainer?.visibility = View.GONE
+        } else {
+            suggestionContainer?.visibility = View.VISIBLE
+        }
         clipboardDismissView?.visibility =
             if (suggestions.any { it.isClipboard() }) View.VISIBLE else View.GONE
         // Measured strip width bounds each chip so one long suggestion cannot
@@ -2159,6 +2208,8 @@ class LiquidGlassImeService : InputMethodService() {
                 // pending suppression flag and resets accumulators.
                 if (suggestionSuppressNextClick ||
                     suggestionScrollInProgress ||
+                    suggestionDragOccurred ||
+                    suggestionMultiTouchOccurred ||
                     SuggestionTouchPolicy.shouldSuppressClick(
                         suggestionScrollDistancePx,
                         suggestionScrollVerticalDistancePx,
@@ -2167,6 +2218,8 @@ class LiquidGlassImeService : InputMethodService() {
                 ) {
                     suggestionSuppressNextClick = false
                     suggestionScrollInProgress = false
+                    suggestionDragOccurred = false
+                    suggestionMultiTouchOccurred = false
                     suggestionScrollDistancePx = 0
                     suggestionScrollVerticalDistancePx = 0
                     return@setOnClickListener

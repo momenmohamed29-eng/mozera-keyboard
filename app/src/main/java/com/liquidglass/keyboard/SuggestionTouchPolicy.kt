@@ -29,7 +29,7 @@ object SuggestionTouchPolicy {
 
     fun isHorizontalDrag(horizontalDisplacementPx: Int, verticalDisplacementPx: Int, slopPx: Int = DEFAULT_TAP_SLOP_PX): Boolean =
         abs(horizontalDisplacementPx) > slopPx &&
-            abs(horizontalDisplacementPx) >= abs(verticalDisplacementPx)
+            abs(horizontalDisplacementPx) > abs(verticalDisplacementPx)
 
     fun isHorizontalScroll(startX: Int, startY: Int, currentX: Int, currentY: Int, slopPx: Int = DEFAULT_TAP_SLOP_PX): Boolean =
         isHorizontalDrag(startX, startY, currentX, currentY, slopPx)

@@ -61,6 +61,15 @@ class SuggestionTouchPolicyTest {
     }
 
     @Test
+    fun equalDiagonalMovementIsNotHorizontalDrag() {
+        // A tie must not be classified as horizontal dominance.
+        assertFalse(SuggestionTouchPolicy.isHorizontalDrag(0, 0, 20, 20, 12))
+        assertFalse(SuggestionTouchPolicy.shouldSuppressClick(20, 20, 12))
+        assertTrue(SuggestionTouchPolicy.isHorizontalDrag(0, 0, 21, 20, 12))
+        assertFalse(SuggestionTouchPolicy.isHorizontalDrag(0, 0, 20, 21, 12))
+    }
+
+    @Test
     fun backAndForthUsesDisplacementNotCumulative() {
         // Net displacement small -> not a drag, even if travel was large.
         assertFalse(SuggestionTouchPolicy.shouldSuppressClick(2, 0, 12))
