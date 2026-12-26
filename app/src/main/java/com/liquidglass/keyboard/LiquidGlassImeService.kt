@@ -293,6 +293,7 @@ class LiquidGlassImeService : InputMethodService() {
         isSymbolsLayout = false
         isSymbolsSecondPage = false
         isClipboardPanelVisible = false
+        clipboardPanelDeferred = false
         isTranslationPanelVisible = false
         isTranslationLangSheetVisible = false
         isEmojiPanelVisible = false
@@ -321,9 +322,16 @@ class LiquidGlassImeService : InputMethodService() {
         return hadOpenUi
     }
 
+    /**
+     * True only when the clipboard panel is requested AND an exact keyboard
+     * height exists. A deferred open keeps the normal keyboard displayed.
+     */
+    private fun isClipboardPanelDisplayed(): Boolean =
+        isClipboardPanelVisible && !clipboardPanelDeferred
+
     /** True when the docked normal keyboard content (not a panel) is displayed. */
     private fun isNormalKeyboardContentDisplayed(): Boolean =
-        !isClipboardPanelVisible && !isEmojiPanelVisible &&
+        !isClipboardPanelDisplayed() && !isEmojiPanelVisible &&
             !isTranslationPanelVisible && !isTranslationLangSheetVisible &&
             !isVoicePanelVisible && !isQuickSettingsVisible &&
             !isStickerPanelVisible && !isTextEditSheetVisible
@@ -376,6 +384,29 @@ class LiquidGlassImeService : InputMethodService() {
             )
         }
         if (next != capturedKeyboardHeightPx) capturedKeyboardHeightPx = next
+        // A clipboard open requested before the first valid measurement stays
+        // deferred (normal keyboard visible) and opens once a height exists.
+        if (recordable) maybeScheduleDeferredClipboardPanelOpen()
+    }
+
+    /**
+     * Schedules at most one rebuild for a deferred clipboard open. Rebuild
+     * coalescing (inputViewRebuildScheduled) and clearing the deferred flag
+     * when the panel is actually built prevent repeated rebuild loops.
+     */
+    private fun maybeScheduleDeferredClipboardPanelOpen() {
+        val resolved = KeyboardHeightPolicy.clipboardPanelHeightPx(
+            capturedKeyboardHeightPx,
+            availableImeContentHeightPx()
+        )
+        if (!ClipboardPanelPresentationPolicy.shouldScheduleDeferredOpen(
+                panelRequested = isClipboardPanelVisible,
+                deferred = clipboardPanelDeferred,
+                rebuildScheduled = inputViewRebuildScheduled,
+                resolvedPanelHeightPx = resolved
+            )
+        ) return
+        scheduleInputViewRebuild()
     }
 
     /**
@@ -384,7 +415,7 @@ class LiquidGlassImeService : InputMethodService() {
      * clamped content height exactly.
      */
     private fun onClipboardPanelLayoutChanged(root: View) {
-        if (!isClipboardPanelVisible) return
+        if (!isClipboardPanelDisplayed()) return
         val laidOut = root.height
         if (laidOut <= 0) return
         val requested = clipboardPanelAppliedHeightPx
@@ -405,7 +436,7 @@ class LiquidGlassImeService : InputMethodService() {
      * panel is open, without rebuilding the panel.
      */
     private fun refreshClipboardPanelHeight() {
-        if (!isClipboardPanelVisible) return
+        if (!isClipboardPanelDisplayed()) return
         val available = availableImeContentHeightPx()
         if (available <= 0 || available == clipboardPanelLastAvailableHeightPx) return
         clipboardPanelLastAvailableHeightPx = available
@@ -433,7 +464,7 @@ class LiquidGlassImeService : InputMethodService() {
         val listener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
             override fun onGlobalLayout() {
                 if (!isImeSessionActive) return
-                if (isClipboardPanelVisible) refreshClipboardPanelHeight()
+                if (isClipboardPanelDisplayed()) refreshClipboardPanelHeight()
                 else recordMeasuredKeyboardHeight()
             }
         }
@@ -455,7 +486,7 @@ class LiquidGlassImeService : InputMethodService() {
         super.onConfigurationChanged(newConfig)
         handler.post {
             if (!isImeSessionActive) return@post
-            if (isClipboardPanelVisible) refreshClipboardPanelHeight()
+            if (isClipboardPanelDisplayed()) refreshClipboardPanelHeight()
             else recordMeasuredKeyboardHeight()
         }
     }
@@ -565,6 +596,8 @@ class LiquidGlassImeService : InputMethodService() {
     internal var isStickerPanelVisible = false
     internal var isQuickSettingsVisible = false
     internal var isClipboardPanelVisible = false
+    /** True while a clipboard open waits for a valid keyboard height measurement. */
+    internal var clipboardPanelDeferred = false
     // Clipboard panel transient UI state (inline flows — AlertDialog never
     // opens from an IME window, so search/move/edit/add all live in-panel).
     internal var clipboardSearchQuery: String? = null
@@ -749,18 +782,25 @@ class LiquidGlassImeService : InputMethodService() {
         // keyboard, clamped only to the real available IME content bounds.
         // Never estimated from dp and never derived from panel content.
         // Emoji keeps using the stored keyboard height as before.
-        val clipboardPanelHeightPx = if (isClipboardPanelVisible) {
+        val requestedClipboardHeightPx = if (isClipboardPanelVisible) {
             KeyboardHeightPolicy.clipboardPanelHeightPx(
                 capturedKeyboardHeightPx,
                 availableImeContentHeightPx()
             )
         } else 0
+        // Without an exact keyboard height the clipboard panel is never shown
+        // content-sized: the open is deferred and the normal keyboard stays.
+        clipboardPanelDeferred = isClipboardPanelVisible &&
+            ClipboardPanelPresentationPolicy.decide(requestedClipboardHeightPx) ==
+            ClipboardPanelPresentation.KEEP_KEYBOARD
+        val showingClipboardPanel = isClipboardPanelVisible && !clipboardPanelDeferred
+        val clipboardPanelHeightPx = if (showingClipboardPanel) requestedClipboardHeightPx else 0
         clipboardPanelAppliedHeightPx = clipboardPanelHeightPx
-        clipboardPanelLastAvailableHeightPx = if (isClipboardPanelVisible) {
+        clipboardPanelLastAvailableHeightPx = if (showingClipboardPanel) {
             availableImeContentHeightPx()
         } else 0
         val fixedHeightPx = when {
-            isClipboardPanelVisible -> clipboardPanelHeightPx
+            showingClipboardPanel -> clipboardPanelHeightPx
             isEmojiPanelVisible && capturedKeyboardHeightPx > 0 -> capturedKeyboardHeightPx
             else -> 0
         }
@@ -915,7 +955,7 @@ class LiquidGlassImeService : InputMethodService() {
         if (isTranslationLangSheetVisible && !isTranslationPanelVisible) {
             isTranslationLangSheetVisible = false
         }
-        if (!isClipboardPanelVisible) {
+        if (!showingClipboardPanel) {
             if (isTranslationLangSheetVisible) {
                 root.addView(createTranslationLanguageSheet())
             } else if (isTranslationPanelVisible) {
@@ -924,7 +964,7 @@ class LiquidGlassImeService : InputMethodService() {
             root.addView(topBar)
         }
 
-        if (isTextEditSheetVisible && !isClipboardPanelVisible &&
+        if (isTextEditSheetVisible && !showingClipboardPanel &&
             !isTranslationPanelVisible && !isTranslationLangSheetVisible &&
             !isQuickSettingsVisible && !isVoicePanelVisible &&
             !isEmojiPanelVisible && !isStickerPanelVisible
@@ -932,34 +972,24 @@ class LiquidGlassImeService : InputMethodService() {
             root.addView(createTextEditSheet())
         }
 
-        if (isQuickSettingsVisible && !isClipboardPanelVisible) {
+        if (isQuickSettingsVisible && !showingClipboardPanel) {
             root.addView(createQuickSettingsPanel())
         }
-        if (isClipboardPanelVisible) {
-            // The clipboard panel replaces the whole keyboard (Gboard-style),
-            // so it must fill exactly the area the keyboard would occupy. When
-            // a captured height is available the root is locked to that height
-            // (see above) and weight=1f makes the panel fill it without
-            // resizing the IME window. Before the first measurement fall back
-            // to WRAP_CONTENT so the panel still shows.
-            if (KeyboardHeightPolicy.hasExactPanelHeight(clipboardPanelHeightPx)) {
-                root.addView(
-                    createClipboardPanel(),
-                    LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-                    )
+        if (showingClipboardPanel) {
+            // The clipboard panel replaces the whole keyboard (Gboard-style)
+            // and exists only when an exact measured keyboard height is
+            // available: the root is locked to that exact px height (see
+            // above) and weight=1f makes the panel fill it without resizing
+            // the IME window. There is deliberately no WRAP_CONTENT fallback;
+            // a deferred open keeps the normal keyboard until a height exists.
+            root.addView(
+                createClipboardPanel(),
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
                 )
-            } else {
-                root.addView(
-                    createClipboardPanel(),
-                    LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    )
-                )
-            }
+            )
         }
-        if (!isClipboardPanelVisible) {
+        if (!showingClipboardPanel) {
             if (isVoicePanelVisible) {
                 root.addView(createVoicePanel())
             }
@@ -1144,7 +1174,7 @@ class LiquidGlassImeService : InputMethodService() {
             keysContainer.addView(rowLayout)
         }
 
-        if (!isEmojiPanelVisible && !isClipboardPanelVisible) root.addView(keysContainer)
+        if (!isEmojiPanelVisible && !showingClipboardPanel) root.addView(keysContainer)
 
         val bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1367,8 +1397,8 @@ class LiquidGlassImeService : InputMethodService() {
                 marginStart = dp(KeyboardLayoutPolicy.ENTER_GAP_DP)
             }
         )
-        if (!isEmojiPanelVisible && !isClipboardPanelVisible) root.addView(bottomRow)
-        if (KeyboardPrefs.isFloatingMode(this) && !isClipboardPanelVisible) {
+        if (!isEmojiPanelVisible && !showingClipboardPanel) root.addView(bottomRow)
+        if (KeyboardPrefs.isFloatingMode(this) && !showingClipboardPanel) {
             root.addView(createFloatingBottomBar())
         }
         updateSmartSuggestions()
@@ -1384,7 +1414,7 @@ class LiquidGlassImeService : InputMethodService() {
         // side with a chevron to restore full width — Gboard-style.
         val oneHandMode = KeyboardPrefs.getOneHandMode(this)
         if (oneHandMode == OneHandModePolicy.OFF || KeyboardPrefs.isFloatingMode(this) ||
-            isClipboardPanelVisible
+            showingClipboardPanel
         ) {
             if (HeightDebug.enabled()) HeightDebug.log("onCreateInputView.return (oneHandOff/float/clipboard)", this, HeightDebug.windowSnapshot(this, window?.window, root))
             return bindHonorGlass(root)
@@ -1434,14 +1464,14 @@ class LiquidGlassImeService : InputMethodService() {
      */
     private fun bindHonorGlass(v: View): View {
         inputRootRef = java.lang.ref.WeakReference(v)
-        clipboardPanelRootRef = if (isClipboardPanelVisible) java.lang.ref.WeakReference(v) else null
+        clipboardPanelRootRef = if (isClipboardPanelDisplayed()) java.lang.ref.WeakReference(v) else null
         // Keep the keyboard height fresh on every layout pass of the displayed
         // content; the clipboard panel follows real window clamps instead.
         v.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             val widthChanged = (right - left) != (oldRight - oldLeft)
             val heightChanged = (bottom - top) != (oldBottom - oldTop)
             if (widthChanged || heightChanged) {
-                if (isClipboardPanelVisible) onClipboardPanelLayoutChanged(v)
+                if (isClipboardPanelDisplayed()) onClipboardPanelLayoutChanged(v)
                 else recordMeasuredKeyboardHeight()
             }
         }
@@ -1710,7 +1740,7 @@ class LiquidGlassImeService : InputMethodService() {
         }
         // Gboard hides the strip on emoji/voice/quick/clipboard surfaces.
         if (isEmojiPanelVisible || isVoicePanelVisible || isQuickSettingsVisible ||
-            isClipboardPanelVisible
+            isClipboardPanelDisplayed()
         ) {
             pendingClipboardChip = null
             clipboardChipThumbnail = null
