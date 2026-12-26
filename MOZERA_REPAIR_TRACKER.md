@@ -416,3 +416,13 @@ The English layout is untouched (not mirrored). Tests: full suite green.
 - Existing `SuggestionBarLayoutPolicy` (dynamic visible count, fitting count, chip max width, scroll need, in-place update) and `SuggestionCommitPolicy` remain the production policies used by the IME; no regression introduced. Clipboard panel height/deferred opening, retention/type-aware deletion, image preview color preservation, emoji behavior and keyboard height settings unchanged.
 - Tests added (+4 in new `SuggestionTouchPolicyTest`, suite 529 -> 533, 0 failures/errors/skipped): tap vs scroll threshold, slop boundary, density scaling, alias parity. Verification: `compileDebugKotlin` success; `testDebugUnitTest` 533 tests 0 failures; `lintDebug` 0 errors / 55 warnings; `assembleDebug` success; APK SHA-256 `fe9ab47fd6e1fdfee767a82e3204561223e6bb8e607d771259661c29139ffad2`.
 - NOT VERIFIED ON DEVICE OR EMULATOR: horizontal swipe feel, tap reliability after scroll and real toolbar width/config changes were not observed. Remaining limitation: dynamic chip count is still capped by the 8 created slots; wider strips scroll horizontally but do not create additional slots at runtime. Emoji, translation, floating/one-handed and unrelated repairs remain untouched/open. No requirement closed based only on JVM tests or CI.
+
+### 2026-12-26 — Batch 13 mandatory completion: touch lifecycle repair
+
+- Suggestion strip gesture state now resets on every new gesture, pointer
+  change, cancel, rebuild and transient state reset.
+- Movement is measured as displacement from the initial down position, not
+  cumulative travel; horizontal vs vertical is distinguished.
+- Production uses ViewConfiguration.scaledTouchSlop passed into policy.
+- SuggestionTouchPolicy aliases updated; 541 JVM tests pass (0 failures).
+- NOT verified on device/emulator; dynamic slot cap (8) remains.

@@ -2,14 +2,11 @@ MOZERA MISSION HANDOFF REPORT
 =============================
 
 Current Branch: freebuff/mozera-repairs
-Latest Code Checkpoint SHA: 43518d70e51688512074dd2ff92f0002a39533a7
-(Batch 13 implementation commit)
-Latest Documentation Commit SHA: 5af634a52962a1249c757efed14a0ea504677714
-(Batch 12 correction documentation commit; Batch 13 documentation commit is
-a separate commit directly on top of the Batch 13 code commit)
-Actual current branch HEAD: the Batch 13 documentation commit directly on top
-of 43518d70e51688512074dd2ff92f0002a39533a7; run `git rev-parse HEAD`
-for the exact SHA
+Latest Code Checkpoint SHA: 32a3b90e877c29f57f18d6b52394fa5967fc0f53
+(Batch 13 mandatory completion implementation commit)
+Latest Documentation Commit SHA: (this commit)
+(Batch 13 mandatory completion documentation commit)
+Actual current branch HEAD: run `git rev-parse HEAD` for the exact SHA
 Historical: Batch 10.1 implementation 68b03ccaa5d923e2878aafd79a6fad0600a42b5b;
 Batch 10.1 documentation / Batch 10.2 parent 20bbf88e8627ea44f86e0824f56b6c0dce6fac56
 Mission Start: December 2026
@@ -856,3 +853,59 @@ Remaining limitations:
   opening with an estimated height.
 - All earlier Batch 12 limitations and open items remain open/unchanged.
 
+
+
+TAKEOVER UPDATE — 2026-12-26 (Buffy, batch 13 mandatory completion)
+--------------------------------------------------------------------
+
+Git state:
+- Branch: freebuff/mozera-repairs
+- Batch 13 mandatory completion starting HEAD: 632513120437b43360e9794186020cbca4f7ef91
+- Batch 13 mandatory completion implementation commit:
+  32a3b90e877c29f57f18d6b52394fa5967fc0f53
+- This documentation commit is separate and directly on top of the code commit.
+- Protected untracked paths preserved untouched: dist/,
+  docs/engineering/ON_DEVICE_VERIFICATION_CHECKLIST_v36.1.1.md, tools/.
+
+Root causes addressed:
+- Touch gesture state was cumulative and could stay stale after a drag, so a
+  later tap could be suppressed.
+- ACTION_DOWN reset lived on the HorizontalScrollView listener and did not
+  fully cover pointer changes, cancel or rebuild.
+- Movement was measured as total travel, so small back-and-forth could cross
+  the threshold.
+- Horizontal vs vertical movement was not distinguished.
+- Production used a hardcoded 12px slop instead of Android's runtime slop.
+
+Implementation changes:
+- SuggestionTouchPolicy: added displacement-based horizontal drag decision
+  (horizontal displacement must exceed slop and dominate vertical), kept
+  isTap, shouldSuppressClick overloads for distance, displacement pair, and
+  coordinate form; added horizontal/vertical displacement helpers; aliases
+  updated.
+- LiquidGlassImeService: tracks initial down X/Y, computes displacement
+  (not cumulative), uses ViewConfiguration.scaledTouchSlop, resets state on
+  new gesture, pointer down/up, cancel, rebuild and transient state reset,
+  consumes pending suppression in chip clicks.
+
+Tests:
+- SuggestionTouchPolicyTest expanded (541 total suite tests, 0 failures,
+  0 errors, 0 skipped).
+
+Verification:
+- compileDebugKotlin: BUILD SUCCESSFUL
+- testDebugUnitTest -PmozeraOfflineDictionaries=true: 541 tests, 0 failures,
+  0 errors, 0 skipped
+- lintDebug -PmozeraOfflineDictionaries=true: BUILD SUCCESSFUL, 0 errors,
+  55 warnings
+- assembleDebug: BUILD SUCCESSFUL
+- APK SHA-256: e1747a7ec9987838c51baf90ffcc7204ba16a67ecfdc4f35207ff9ba4ba47376
+
+NOT VERIFIED ON DEVICE OR EMULATOR: no physical device or emulator; no
+instrumentation tests run. Touch dispatch feel, parent interception and
+multi-touch behavior remain unverified on Android.
+
+Remaining limitations:
+- Dynamic suggestion slot count still capped at 8 pre-created slots.
+- Emoji, translation, floating/one-handed and unrelated repairs remain
+  untouched/open.
